@@ -97,6 +97,14 @@ fn fill_error_tile(atlas: &mut [u8], tile: u32) {
 /// Decode a PNG file and write its pixels into the given tile in the atlas.
 fn load_png_into_atlas(atlas: &mut [u8], tile: u32, path: &Path) -> Result<(), String> {
     let img = image::open(path).map_err(|e| format!("decode: {e}"))?;
+    // Animated block textures are vertical frame strips (water is 16x32
+    // frames). Use the standard first frame instead of squashing every frame
+    // into one tile, which turns the water into horizontal smear lines.
+    let img = if img.height() > img.width() {
+        img.crop_imm(0, 0, img.width(), img.width())
+    } else {
+        img
+    };
     let resized = img.resize_exact(ATLAS_TILE_SIZE, ATLAS_TILE_SIZE, FilterType::Nearest);
     let rgba_img = resized.to_rgba8();
     let tile_x = (tile % ATLAS_TILES) * ATLAS_TILE_SIZE;

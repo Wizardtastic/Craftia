@@ -161,6 +161,13 @@ fn load_png_into_atlas(
     filter: FilterType,
 ) -> Result<(), String> {
     let img = image::open(path).map_err(|e| format!("decode: {e}"))?;
+    // Animated block textures are vertical frame strips; use their standard
+    // first frame instead of squashing all frames into one tile.
+    let img = if img.height() > img.width() {
+        img.crop_imm(0, 0, img.width(), img.width())
+    } else {
+        img
+    };
     let resized = img.resize_exact(ATLAS_TILE_SIZE, ATLAS_TILE_SIZE, filter);
     let rgba_img = resized.to_rgba8();
     let tile_x = (tile % ATLAS_TILES) * ATLAS_TILE_SIZE;

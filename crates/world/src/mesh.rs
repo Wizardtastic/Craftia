@@ -1384,8 +1384,12 @@ where
                 } else {
                     info.surface && corner.y > 0.5
                 };
-                let cx = corner.x.round() as i32;
-                let cz = corner.z.round() as i32;
+                // `base` places a side face on the block boundary. FACE_CORNERS
+                // is relative to that plane, so include the base offset here;
+                // using only the relative corner sampled the block interior
+                // and made side-edge water vertices disagree with the top.
+                let cx = (base.x + corner.x).round() as i32;
+                let cz = (base.z + corner.z).round() as i32;
                 let vertex_amplitude = if surface_vertex {
                     corner_amplitude(cx, cz)
                 } else {
@@ -2073,6 +2077,73 @@ mod tests {
             .expect("top water vertex carries animation data");
         assert_eq!((top.water >> 3) & 1, 1, "surface flag must be set");
         assert_eq!((top.water >> 8) & 0xFF, 48, "amplitude must round-trip");
+    }
+
+    #[test]
+    fn adjacent_water_quads_agree_at_shared_corners() {
+        // Regression for the hairline/dotted cracks that appeared when each
+        // water quad took its wave direction/rapids from its own column. At a
+        // shared corner both quads must pack exactly the same wave fields, or
+        // the vertex shader displaces the two copies to different points.
+        let reg = BlockRegistry::with_builtins();
+        let water = reg.id_of("water").unwrap();
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0, 0));
+        for z in 0..2 {
+            for x in 0..2 {
+                chunk.set(x, 1, z, water);
+            }
+        }
+        let sample = move |x: i32, y: i32, z: i32| {
+            if y == 1 && (0..2).contains(&x) && (0..2).contains(&z) {
+                water
+            } else {
+                BlockId::AIR
+            }
+        };
+        let sample_water = |x: i32, y: i32, z: i32| {
+            if y == 1 && (0..2).contains(&x) && (0..2).contains(&z) {
+                WaterVertexInfo {
+                    kind: WaterKind::Ocean.as_u8(),
+                    fill: 255,
+                    amplitude: 40 + (x * 7 + z * 3) as u8,
+                    flow_angle: (x * 53 + z * 17) as u8,
+                    flow_speed: 90,
+                    rapids: (x * 11 + z * 5) as u8,
+                    surface: true,
+                }
+            } else {
+                WaterVertexInfo::default()
+            }
+        };
+        let bundle = ChunkMesher.build(&chunk, &reg, sample, sample_water, |_, _, _| true);
+
+        use std::collections::{BTreeSet, HashMap};
+        let mut by_position: HashMap<(i32, i32), BTreeSet<u32>> = HashMap::new();
+        for vertex in &bundle.transparent.vertices {
+            let p = vertex.position();
+            // Top surface vertices are at y=2 for a full water block at y=1.
+            if (p[1] - 2.0).abs() > 1e-5 || vertex.water & (1 << 3) == 0 {
+                continue;
+            }
+            by_position
+                .entry((p[0].round() as i32, p[2].round() as i32))
+                .or_default()
+                .insert(vertex.water);
+        }
+        let mut shared = 0;
+        for (position, fields) in &by_position {
+            assert_eq!(
+                fields.len(),
+                1,
+                "water vertices at shared corner {:?} carry different wave fields: {:?}",
+                position,
+                fields
+            );
+            if position.0 == 1 || position.1 == 1 {
+                shared += 1;
+            }
+        }
+        assert!(shared >= 4, "expected shared water corners in the mesh");
     }
 
     #[test]

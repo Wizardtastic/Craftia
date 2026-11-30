@@ -12,7 +12,7 @@ use voxel_core::{ATLAS_PIXELS, ATLAS_TILES, ATLAS_TILE_SIZE};
 const MAGIC: &[u8; 20] = b"VOXEL_ASSET_CACHE_v1";
 
 /// Cache schema version.
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 /// Atlas format: raw RGBA8.
 const FORMAT_RGBA8: u8 = 0;

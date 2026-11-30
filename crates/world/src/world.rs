@@ -1920,36 +1920,31 @@ mod tests {
     fn water_submersion_counts_wave_crests_above_the_top_voxel() {
         let world = World::new(42);
         let cp = ChunkPos::new(0, 0, 0);
-        // Use a deeper column than the minimum needed for a surface cell:
-        // the six-swell spectrum deliberately spreads crest phases, so a
-        // 4-block column no longer reaches the old single-swell peak at this
-        // particular sample point. Eight blocks gives the same test a real
-        // crest while still exercising the surface-vs-voxel split.
-        let surface_cell = 8;
-        world.insert_chunk(cp, chunk_with_water(WaterKind::Ocean, 255, surface_cell));
-        let flat_top = (surface_cell + 1) as f32;
+        world.insert_chunk(cp, chunk_with_water(WaterKind::Ocean, 255, 4));
         let column = world.water_column_at(0, 0).unwrap();
         assert!(column.wave_amplitude() > 0.5,
                 "test needs a wave large enough to clear the voxel top");
 
         // Advance the clock to a crest whose surface is above the flat top
-        // voxel. Old block-scan submersion reported zero here.
+        // voxel (y = 5). Old block-scan submersion reported zero here. The
+        // six-swell spectrum has non-commensurate phase speeds, so allow a
+        // longer search rather than weakening the crest requirement.
         let mut surface = 0.0;
-        for _ in 0..400 {
+        for _ in 0..4_000 {
             world.tick_water(0.1);
             surface = world
                 .water_column_at(0, 0)
                 .unwrap()
                 .surface_at(0.5, 0.5, world.water_time());
-            if surface > flat_top + 0.5 {
+            if surface > 5.5 {
                 break;
             }
         }
-        assert!(surface > flat_top + 0.5, "no crest found (surface={surface})");
+        assert!(surface > 5.5, "no crest found (surface={surface})");
 
         let submerged = world.water_submersion(
-            glam::Vec3::new(0.2, flat_top + 0.1, 0.2),
-            glam::Vec3::new(0.8, flat_top + 0.9, 0.8),
+            glam::Vec3::new(0.2, 5.1, 0.2),
+            glam::Vec3::new(0.8, 5.9, 0.8),
         );
         assert!(submerged > 0.4, "crest must buoy the box (sub={submerged})");
     }

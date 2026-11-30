@@ -702,40 +702,8 @@ vec3 water_wave_normal(vec3 wp, uint kind, float amp, float angle,
     return normalize(vec3(-(hx - h0) / e, 1.0, -(hz - h0) / e));
 }
 
-// Fine wind ripples layered on top of the displaced swell. These are normal
-// detail only (no vertex displacement), which gives the surface a broken,
-// water-like highlight without increasing the transparent mesh tessellation.
-vec3 water_ripple_normal(vec2 p, float t) {
-    const float a1 = 0.58;
-    const float a2 = -0.74;
-    float k1 = WATER_TAU / 2.6;
-    float k2 = WATER_TAU / 1.55;
-    float w1 = sqrt(WATER_G * k1);
-    float w2 = sqrt(WATER_G * k2);
-    float along1 = p.x * cos(a1) + p.y * sin(a1);
-    float along2 = p.x * cos(a2) + p.y * sin(a2);
-    float amp1 = 0.055;
-    float amp2 = 0.032;
-    float phase1 = k1 * along1 - w1 * t * 1.15;
-    float phase2 = k2 * along2 - w2 * t * 1.35 + 2.1;
-    float dhdx = amp1 * k1 * cos(phase1) * cos(a1)
-               + amp2 * k2 * cos(phase2) * cos(a2);
-    float dhdz = amp1 * k1 * cos(phase1) * sin(a1)
-               + amp2 * k2 * cos(phase2) * sin(a2);
-    return normalize(vec3(-dhdx, 1.0, -dhdz));
-}
-
 float fresnel_schlick(float cos_theta, float f0) {
     return f0 + (1.0 - f0) * pow(1.0 - cos_theta, 5.0);
-}
-
-// Ray-traced water column depth: march straight down until an opaque voxel.
-// This replaces any depth-buffer guessing with the real geometry beneath the
-// surface, and gives Beer absorption the true optical path.
-float water_column_depth(vec3 surface) {
-    TraceHit hit = trace_voxels(surface + vec3(0.0, -0.05, 0.0),
-                                vec3(0.0, -1.0, 0.0), 24.0, 32, false);
-    return hit.hit ? clamp(hit.distance, 0.2, 16.0) : 6.0;
 }
 
 void main() {
@@ -805,10 +773,6 @@ void main() {
     if (is_water_block && abs(n.y) > 0.2) {
         n = water_wave_normal(frag_world_pos, water_kind, water_amp,
                               water_angle, water_rapids, water_time);
-        if (water_amp > 0.02) {
-            vec3 ripple = water_ripple_normal(frag_world_pos.xz, water_time);
-            n = normalize(vec3(n.x + ripple.x, n.y, n.z + ripple.z));
-        }
         if (dot(n, v) < 0.0) n = -n;
     }
 
@@ -891,12 +855,6 @@ void main() {
         vec3 reflected = low_quality
             ? sky_radiance(reflect(-v, wn))
             : trace_reflection(frag_world_pos, wn, v, 0.08, seed);
-        // A traced reflection can be black when it hits off-screen geometry,
-        // and a wave face tilted toward the camera can reflect below the
-        // horizon. Both produced thin black slivers across the surface. Keep
-        // the reflection no darker than the sky/water base instead.
-        reflected = max(reflected, sky_radiance(reflect(-v, wn)) * 0.65);
-        reflected = max(reflected, vec3(0.035, 0.16, 0.24));
         // Sun/moon glitter path.
         vec3 wr = reflect(-v, wn);
         if (sun_vis > 0.0) {
@@ -904,60 +862,17 @@ void main() {
                        * pow(max(dot(wr, sun_dir), 0.0), 500.0) * 3.0 * sun_shadow;
         }
 
-        // Refraction: reuse the visible opaque scene, but derive the water
-        // column from a ray-traced march through the actual lake bed.
-        vec2 scene_uv = gl_FragCoord.xy / vec2(textureSize(scene_opaque, 0));
-        // Low quality derives the optical depth from the local water grid
-        // instead of marching a second ray down to the lake bed.
-        float column = low_quality
-            ? clamp(local.caustic_surface - local.bed_surface, 0.2, 16.0)
-            : water_column_depth(frag_world_pos);
-        vec3 absorption = vec3(
-            float(mat.absorption_pad & 0xFFu),
-            float((mat.absorption_pad >> 8u) & 0xFFu),
-            float((mat.absorption_pad >> 16u) & 0xFFu)) / 255.0;
-        if (absorption == vec3(0.0)) absorption = vec3(0.42, 0.12, 0.07);
-        vec3 beer = exp(-absorption * column * 2.4);
-        // Waves bend the view ray: shift the opaque-scene lookup along the
-        // surface normal, then absorb over the true water-column length.
-        float bend = 0.006 + 0.020 * water_rapids;
-        vec2 refract_uv = clamp(scene_uv + wn.xz * bend * clamp(column * 0.5, 0.25, 1.0),
-                                vec2(0.001), vec2(0.999));
-        vec3 refracted = textureLod(scene_opaque, refract_uv, 0.0).rgb * beer;
-        refracted = mix(refracted, refracted * (albedo * 2.6 + 0.03), 0.30);
-        // The scene copy can contain unrendered/black pixels just outside the
-        // shoreline; keep those from turning into black cracks in the water.
-        refracted = max(refracted, vec3(0.02, 0.10, 0.16));
-        // Dark, saturated deep water instead of a mirror of the pale seabed.
-        // At depth the block grid of the seabed should disappear; near shore
-        // the bottom remains visible through the shallow-water path.
-        vec3 water_base = vec3(0.035, 0.16, 0.24);
-        float depth_fade = smoothstep(1.5, 10.0, column);
-        refracted = mix(refracted, water_base, depth_fade * 0.55);
-        // Water body receives the same traced lighting (sparkle + depth).
-        refracted += water_base * (ambient + direct + emissive_light) * 0.30;
-
-        vec3 water_col = mix(refracted, reflected, clamp(fres + 0.10, 0.0, 1.0));
-        water_col = max(water_col, vec3(0.015, 0.07, 0.11));
-
-        // White water: rapids, the shallow band at the shore, and the crests
-        // of large swells (which only reach full height well offshore).
-        float foam = water_rapids * 0.45;
-        foam += (1.0 - smoothstep(0.4, 2.5, column)) * 0.28;
-        if (water_amp > 0.05) {
-            float crest = water_wave_height(water_kind, water_amp, water_angle,
-                                            water_rapids, frag_world_pos.xz, t)
-                        / max(water_amp, 1e-4);
-            foam += smoothstep(0.80, 1.0, crest) * 0.18;
-        }
-        foam = clamp(foam, 0.0, 0.75);
-        water_col = mix(water_col, vec3(0.82, 0.90, 0.94), foam);
-
+        // Use the standard water tile as the surface colour. The previous
+        // custom refraction/tint path made the texture look like a separate
+        // noisy material; this keeps the atlas water texture, lightly tinted
+        // blue, and only adds a small reflected-sky sheen.
+        vec3 water_texture = albedo * vec3(0.12, 0.42, 0.72) * 2.0;
+        float water_ndl = clamp(dot(wn, sun_dir), 0.0, 1.0);
+        vec3 water_col = water_texture * (0.20 + 0.80 * water_ndl);
+        water_col += water_texture * ambient * 0.5;
+        water_col += reflected * (0.10 + fres * 0.25);
         tinted = water_col;
-        // Deep water must not show the opaque seabed through the blend: its
-        // block grid reads as cracks in the otherwise smooth surface. Keep
-        // shallow water translucent so the bottom and shoreline stay visible.
-        out_alpha = clamp(tex.a + fres * 1.2 + foam * 0.3 + depth_fade * 0.50, 0.0, 1.0);
+        out_alpha = clamp(tex.a + 0.10, 0.0, 1.0);
     }
 
     // ── Glass / translucent absorption ───────────────────────────────────
@@ -1040,13 +955,7 @@ void main() {
         }
         // Fog is only lit where it can actually see the sky/sun/moon. A dark
         // cave or sealed room therefore fades to black instead of grey haze.
-        // Water is a horizontal surface; tracing straight up from a midway
-        // point that can be inside a wave produces broken dark fog bands.
-        // Water already gets its depth/reflection treatment above, so use the
-        // open-sky fog colour instead of the voxel shadow ray here.
-        sky_fog = is_water_block
-            ? 1.0
-            : trace_voxels(mid, vec3(0.0, 1.0, 0.0), 96.0, 128, false).transmittance;
+        sky_fog = trace_voxels(mid, vec3(0.0, 1.0, 0.0), 96.0, 128, false).transmittance;
         vec3 haze = fog_col * sky_fog
                   + rt.sun_color_radius.rgb * sun_fog * 0.55
                   + rt.moon_color_radius.rgb * moon_fog * 0.25;
