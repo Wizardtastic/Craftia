@@ -79,8 +79,8 @@ pub struct GraphicsSettings {
     /// Strength of the cool-tint wet-edge added to non-water blocks just
     /// below the water surface. 0.0 disables.
     pub wet_edge_strength: f32,
-    /// Strength of sun caustics on submerged (non-water) terrain. 0.0
-    /// disables.
+    /// Strength of the animated sun-caustic network projected onto
+    /// submerged (non-water) terrain. 0.0 disables.
     pub caustics_strength: f32,
     /// Strength of the cherry-yellow chlorophyll backlight on leaves when
     /// the sun hits their back face. 0.0 disables.

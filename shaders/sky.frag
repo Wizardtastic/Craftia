@@ -16,6 +16,7 @@ layout(set = 0, binding = 0) uniform Sky {
     vec4 moon_color;        // rgb = moon radiance, a = angular radius
     vec4 sky_ambient;       // rgb = ambient floor, a = night factor
     vec4 fog_time;          // rgb = fog colour, a = time (seconds)
+    vec4 underwater_pad;    // x = 1 when the camera is underwater
 } sky;
 
 float hash21(vec2 p) {
@@ -50,6 +51,7 @@ void main() {
     float sun_vis = sky.sun_dir_vis.w;
     float night = sky.sky_ambient.a;
     float sun_up = sun_dir.y;
+    bool underwater = sky.underwater_pad.x > 0.5;
 
     float day = smoothstep(-0.10, 0.22, sun_up);
     float twilight = exp(-pow((sun_up - 0.02) / 0.16, 2.0));
@@ -59,10 +61,15 @@ void main() {
     vec3 extinction = exp(-air_mass * vec3(0.35, 0.95, 2.40) * 0.55);
     vec3 sun_tint = mix(vec3(1.0), extinction, 0.85);
 
-    vec3 zenith_day = vec3(0.145, 0.360, 0.860);
-    vec3 horizon_day = vec3(0.610, 0.775, 0.980);
-    vec3 zenith_night = vec3(0.004, 0.006, 0.016);
-    vec3 horizon_night = vec3(0.010, 0.016, 0.034);
+    // Underwater, replace the air palette with the teal medium's gradient so
+    // shoreline gaps do not show an air sky. The two uniforms are set to that
+    // palette by the renderer; above water they are not used for the zenith.
+    vec3 zenith_day = underwater ? sky.sky_ambient.rgb : vec3(0.145, 0.360, 0.860);
+    vec3 horizon_day = underwater ? sky.fog_time.rgb : vec3(0.610, 0.775, 0.980);
+    vec3 zenith_night = underwater ? sky.sky_ambient.rgb * 0.35
+                                   : vec3(0.004, 0.006, 0.016);
+    vec3 horizon_night = underwater ? sky.fog_time.rgb * 0.35
+                                    : vec3(0.010, 0.016, 0.034);
 
     vec3 zenith = mix(zenith_night, zenith_day, day);
     vec3 horizon = mix(horizon_night, horizon_day, day);
@@ -95,7 +102,7 @@ void main() {
     sky_col += sun_tint * disc * sun_energy * 9.0 * smoothstep(-0.03, 0.02, sun_up);
 
     // Moon disc + halo, scaled by the illuminated fraction (phase).
-    if (moon_dir.y > -0.05) {
+    if (!underwater && moon_dir.y > -0.05) {
         float moon_mu = max(dot(dir, moon_dir), 0.0);
         float moon_vis = smoothstep(-0.04, 0.06, moon_dir.y);
         float phase = clamp(sky.moon_dir_phase.w, 0.0, 1.0);

@@ -43,6 +43,9 @@ pub(super) struct SkyUbo {
     pub(super) sky_ambient: [f32; 4],
     /// rgb = fog colour, a = game time in seconds.
     pub(super) fog_time: [f32; 4],
+    /// x = 1 while the camera is underwater; selects the teal sky palette and
+    /// hides the moon disc. Remaining components are padding.
+    pub(super) underwater_pad: [f32; 4],
 }
 
 /// Per-frame ray-tracing uniform (chunk descriptor binding 4).

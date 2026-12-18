@@ -11,7 +11,7 @@ use voxel_core::{BlockId, WORLD_HEIGHT_BLOCKS, SEA_LEVEL};
 use crate::gen::{BiomeId, ColumnInfo, TerrainGenerator};
 use crate::mesh::{ChunkMesh, ChunkVertex};
 use crate::registry::{BlockRegistry, Face};
-use crate::water::WaterVertexInfo;
+use crate::water::{WaterVertexInfo, WATER_SURFACE_INSET};
 
 /// Side length of one far tile, in chunks.
 pub const FAR_TILE_CHUNKS: i32 = 8;
@@ -74,6 +74,18 @@ fn water_payload(info: &ColumnInfo) -> u32 {
     .pack()
 }
 
+/// Height of a far-LOD water plane for one coarse cell.
+///
+/// Start from the live inset surface (the same two-pixel level the mesher
+/// uses), drop a small LOD bias so the coarse plane depth-tests behind the
+/// full-detail water it overlaps, then clamp it above the coarse terrain top.
+/// Without the clamp, a shallow shoreline whose water is less than the bias
+/// deep would lose its far water plane below the opaque ground.
+fn far_water_surface(info: &ColumnInfo, coarse_top: f32) -> f32 {
+    let live = info.water_surface - WATER_SURFACE_INSET;
+    (live - 0.10).max(coarse_top + 0.02)
+}
+
 fn sample_cell(gen: &TerrainGenerator, reg: &BlockRegistry, wx: i32, wz: i32) -> Cell {
     let info = gen.column_info(wx, wz);
     // Sit slightly below the rounded height so coarse tiles depth-test behind
@@ -83,7 +95,7 @@ fn sample_cell(gen: &TerrainGenerator, reg: &BlockRegistry, wx: i32, wz: i32) ->
     let water = if info.water_kind != crate::water::WaterKind::None
         && info.water_surface > info.height + 0.05
     {
-        Some((info.water_surface - 0.35, water_payload(&info)))
+        Some((far_water_surface(&info, top), water_payload(&info)))
     } else {
         None
     };
@@ -355,5 +367,72 @@ mod tests {
             }
         }
         assert!(saw_water, "expected at least one far tile with water");
+    }
+
+    #[test]
+    fn far_water_plane_applies_the_two_pixel_inset() {
+        let gen = TerrainGenerator::new(5);
+        let reg = BlockRegistry::with_builtins();
+        let mut checked = false;
+        'outer: for tz in -2..=2 {
+            for tx in -2..=2 {
+                let tile = build_far_lod_tile(&gen, &reg, tx, tz);
+                let origin_x = tx * FAR_TILE_BLOCKS;
+                let origin_z = tz * FAR_TILE_BLOCKS;
+                for v in &tile.transparent.vertices {
+                    let pos = v.position();
+                    // The plane is cell-aligned; sample the same cell centre
+                    // the tile builder used.
+                    let cell_x = (pos[0] / FAR_CELL_BLOCKS as f32).floor() as i32;
+                    let cell_z = (pos[2] / FAR_CELL_BLOCKS as f32).floor() as i32;
+                    let wx = origin_x + cell_x * FAR_CELL_BLOCKS + FAR_CELL_BLOCKS / 2;
+                    let wz = origin_z + cell_z * FAR_CELL_BLOCKS + FAR_CELL_BLOCKS / 2;
+                    let info = gen.column_info(wx, wz);
+                    if info.water_kind == crate::water::WaterKind::None
+                        || info.water_surface <= info.height + 0.05
+                    {
+                        continue;
+                    }
+                    let coarse_top = (info.height.round() - 0.4).max(0.0);
+                    let expected = far_water_surface(&info, coarse_top);
+                    // Mesh positions are u16 fixed point in 1/256-block steps.
+                    let expected_q = (expected * 256.0).round() / 256.0;
+                    assert!(
+                        (pos[1] - expected_q).abs() < 1e-5,
+                        "far water at {pos:?} should be {expected_q} for {:?}",
+                        info.water_kind
+                    );
+                    checked = true;
+                    break 'outer;
+                }
+            }
+        }
+        assert!(checked, "expected at least one far water vertex");
+    }
+
+    #[test]
+    fn far_water_plane_stays_above_a_shallow_shore() {
+        let info = ColumnInfo {
+            height: 61.7,
+            biome: BiomeId::Beach,
+            water_kind: crate::water::WaterKind::River,
+            water_surface: 62.0,
+            flow_angle: 0,
+            flow_speed: 0,
+            rapids: 0,
+        };
+        let coarse_top = (info.height.round() - 0.4).max(0.0);
+        let wy = far_water_surface(&info, coarse_top);
+        assert!(
+            wy > coarse_top,
+            "shallow far water {wy} must stay above coarse top {coarse_top}"
+        );
+        assert!(
+            (wy - (info.water_surface - WATER_SURFACE_INSET - 0.10)).abs() < 1e-6
+        );
+        // If a coarse cell's top would swallow the biased plane, the clamp
+        // still keeps the far water visible instead of hiding it.
+        let high_top = 61.80;
+        assert!((far_water_surface(&info, high_top) - (high_top + 0.02)).abs() < 1e-6);
     }
 }

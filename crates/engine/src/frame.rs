@@ -1767,8 +1767,9 @@ impl crate::EngineApp {
         }
     }
 
-    /// Push a local water-surface height grid to the renderer so caustics and
-    /// wet edges use the actual lake/river surface instead of global sea level.
+    /// Push a local water-body grid to the renderer so caustics and wet edges
+    /// use the actual lake/river surface and wave state instead of global sea
+    /// level.
     fn sync_water_surface_grid(&mut self, camera_pos: glam::Vec3) {
         const REFRESH_FRAMES: u32 = 120;
         let size = voxel_render::WATER_SURFACE_GRID_SIZE;

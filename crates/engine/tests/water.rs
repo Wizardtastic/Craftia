@@ -220,7 +220,9 @@ fn player_floats_in_the_generated_seed_lake() {
         .water_column_at(-735, -251)
         .expect("generated lake column");
     assert_eq!(column.kind, WaterKind::Lake);
-    assert!((column.surface_y - 72.0).abs() < 0.01);
+    assert!(
+        (column.surface_y - (72.0 - voxel_world::water::WATER_SURFACE_INSET)).abs() < 0.01
+    );
 
     // The renderer's caustics/wet-edge grid must carry the lake's surface,
     // not the global sea level.
@@ -229,8 +231,9 @@ fn player_floats_in_the_generated_seed_lake() {
         81 * voxel_world::water::WATER_SURFACE_FLOATS_PER_CELL
     ];
     world.fill_water_surface_grid(-738, -254, 9, &mut grid);
+    let expected_surface = 72.0 - voxel_world::water::WATER_SURFACE_INSET;
     assert!(
-        grid.iter().any(|v| (*v - 72.0).abs() < 0.01),
+        grid.iter().any(|v| (*v - expected_surface).abs() < 0.01),
         "lake surface missing from grid: {grid:?}"
     );
     assert!(
@@ -407,5 +410,19 @@ fn river_current_carries_a_floating_item_downstream() {
         pos.y > WATER_SURFACE - 0.8 && pos.y < WATER_SURFACE + 0.8,
         "item should ride the river surface, y={}",
         pos.y
+    );
+}
+
+#[test]
+fn water_grid_layout_matches_between_world_and_renderer() {
+    assert_eq!(
+        voxel_render::WATER_SURFACE_GRID_LAYERS,
+        voxel_world::water::WATER_SURFACE_LAYERS,
+        "the shader buffer and the world writer must stack the same body count"
+    );
+    assert_eq!(
+        voxel_render::WATER_SURFACE_GRID_FLOATS_PER_LAYER,
+        voxel_world::water::WATER_SURFACE_FLOATS_PER_LAYER,
+        "the shader buffer and the world writer must use the same per-layer record"
     );
 }

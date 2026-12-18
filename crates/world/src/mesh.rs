@@ -1866,6 +1866,55 @@ mod tests {
     }
 
     #[test]
+    fn solid_faces_adjacent_to_water_are_emitted() {
+        // Water is transparent, so a solid face touching it is exposed and
+        // must stay in the opaque mesh. This locks the emission behavior: the
+        // underwater holes were a lighting problem (near-black faces), not a
+        // missing quad, so a future transparent-water change must not regress
+        // the geometry.
+        let reg = BlockRegistry::with_builtins();
+        let stone = reg.id_of("stone").unwrap();
+        let water = reg.id_of("water").unwrap();
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0, 0));
+        chunk.set(0, 0, 0, stone);
+        chunk.set(1, 0, 0, water);
+        chunk.set(0, 1, 0, water);
+        let sample = move |x: i32, y: i32, z: i32| match (x, y, z) {
+            (0, 0, 0) => stone,
+            (1, 0, 0) | (0, 1, 0) => water,
+            _ => BlockId::AIR,
+        };
+        let water_sample = move |x: i32, y: i32, z: i32| {
+            if sample(x, y, z) == water {
+                WaterVertexInfo {
+                    kind: 1,
+                    fill: 255,
+                    surface: true,
+                    ..Default::default()
+                }
+            } else {
+                WaterVertexInfo::default()
+            }
+        };
+        let bundle = ChunkMesher.build(&chunk, &reg, sample, water_sample, |_, _, _| true);
+        let positions: Vec<[f32; 3]> = bundle.opaque.vertices.iter().map(|v| v.position()).collect();
+        assert!(
+            positions.iter().any(|p| {
+                (p[0] - 1.0).abs() < 1e-4
+                    && p[1] < 0.5
+                    && (-1e-4..=1.0 + 1e-4).contains(&p[2])
+            }),
+            "stone face next to water must be emitted"
+        );
+        assert!(
+            positions.iter().any(|p| {
+                (p[1] - 1.0).abs() < 1e-4 && p[0] < 0.5 && p[2] < 0.5
+            }),
+            "stone top face under water must be emitted"
+        );
+    }
+
+    #[test]
     fn water_fast_path_keeps_wall_above_lower_neighbour() {
         let reg = BlockRegistry::with_builtins();
         let water = reg.id_of("water").unwrap();
@@ -2077,6 +2126,44 @@ mod tests {
             .expect("top water vertex carries animation data");
         assert_eq!((top.water >> 3) & 1, 1, "surface flag must be set");
         assert_eq!((top.water >> 8) & 0xFF, 48, "amplitude must round-trip");
+    }
+
+    #[test]
+    fn inset_water_surface_top_face_emits_at_seven_eighths() {
+        let reg = BlockRegistry::with_builtins();
+        let water = reg.id_of("water").unwrap();
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0, 0));
+        chunk.set(0, 1, 0, water);
+        // A full cell after the two-pixel inset: 0.875 * 255 = 223.
+        let info = WaterVertexInfo {
+            kind: WaterKind::Ocean.as_u8(),
+            fill: 223,
+            ..WaterVertexInfo::default()
+        };
+        let sample_water = move |x: i32, y: i32, z: i32| {
+            if (x, y, z) == (0, 1, 0) {
+                info
+            } else {
+                WaterVertexInfo::default()
+            }
+        };
+        let bundle = ChunkMesher.build(
+            &chunk,
+            &reg,
+            air_sample,
+            sample_water,
+            air_loaded_sample,
+        );
+        let top_y = bundle
+            .transparent
+            .vertices
+            .iter()
+            .map(|v| v.position()[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (top_y - 1.875).abs() < 1e-5,
+            "a full inset water cell must emit its top face at y + 0.875, got {top_y}"
+        );
     }
 
     #[test]

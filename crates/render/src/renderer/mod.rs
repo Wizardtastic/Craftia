@@ -63,6 +63,9 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 const GPU_TIMESTAMP_COUNT: u32 = 7; // frame_start, sky_end, opaque_end, transparent_end, ui_end, main_pass_end, post_end
 const GPU_TIMESTAMP_TRANSPARENT_END: usize = 3;
 const GPU_TIMESTAMP_UI_END: usize = 4;
+/// Linear in-scatter colour used for the underwater clear and fog UBOs. The
+/// matching shader constant is `UNDERWATER_SHALLOW` in shaders/chunk.frag.
+const UNDERWATER_CLEAR: [f32; 3] = [0.075, 0.27, 0.21];
 
 /// GPU timing results for a single frame (in milliseconds).
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,8 +192,15 @@ pub const WATER_SURFACE_GRID_LAYERS: usize = 2;
 /// Sentinel for "no water in this layer"; matches `shaders/chunk.frag`.
 pub const WATER_SURFACE_GRID_NONE: f32 = -1000.0;
 const WATER_SURFACE_GRID_HEADER: u64 = 16;
+/// Floats per body layer in the upload: surface, bed, kind, amplitude,
+/// angle, rapids, pad, pad. Matches `WATER_SURFACE_FLOATS_PER_LAYER` in
+/// `voxel_world::water` and the `vec4` pairs in `shaders/chunk.frag`.
+pub const WATER_SURFACE_GRID_FLOATS_PER_LAYER: usize = 8;
 const WATER_SURFACE_GRID_FLOATS: usize =
-    WATER_SURFACE_GRID_SIZE * WATER_SURFACE_GRID_SIZE * WATER_SURFACE_GRID_LAYERS * 2;
+    WATER_SURFACE_GRID_SIZE
+        * WATER_SURFACE_GRID_SIZE
+        * WATER_SURFACE_GRID_LAYERS
+        * WATER_SURFACE_GRID_FLOATS_PER_LAYER;
 const WATER_SURFACE_GRID_BYTES: u64 =
     WATER_SURFACE_GRID_HEADER + (WATER_SURFACE_GRID_FLOATS * 4) as u64;
 
@@ -334,10 +344,12 @@ pub struct Renderer {
     /// on the renderer at hot-path time.
     material_table_dirty: bool,
 
-    /// Local water-surface height grid (chunk binding 11), laid out as a
-    /// 16-byte header (`origin.x`, `origin.z`, `size`, `valid`) followed by
-    /// row-major `size * size` f32 surfaces. Positive = actual water, negative
-    /// = dry shore within two blocks (wet edges only), sentinel = no water.
+    /// Local water-body grid (chunk binding 11), laid out as a 16-byte header
+    /// (`origin.x`, `origin.z`, `size`, `valid`) followed by two body layers
+    /// per row-major cell. Each layer is eight floats: surface, bed, kind,
+    /// amplitude, angle, rapids, pad, pad. Positive surface = actual water,
+    /// negative = dry shore within two blocks (wet edges only), sentinel = no
+    /// water. The wave fields drive the refracted caustic trace.
     water_surface_ubo: GpuBuffer,
     pending_water_surface: Vec<f32>,
     pending_water_surface_origin: [f32; 2],
@@ -2491,7 +2503,14 @@ impl Renderer {
         self.sky_underwater = l.underwater;
         self.reflection_strength = l.reflection_strength.clamp(0.0, 1.0);
         if l.underwater {
-            self.config.clear_color = [0.01, 0.05, 0.15, 1.0];
+            // Match the shader's shallow-water in-scatter so the first frame
+            // before chunks cover the screen already reads as water.
+            self.config.clear_color = [
+                UNDERWATER_CLEAR[0],
+                UNDERWATER_CLEAR[1],
+                UNDERWATER_CLEAR[2],
+                1.0,
+            ];
         } else {
             self.config.clear_color = [l.fog_color[0], l.fog_color[1], l.fog_color[2], 1.0];
         }
@@ -2662,7 +2681,8 @@ impl Renderer {
 
     /// Push a local water-body grid (chunk binding 11) for the next frame.
     /// `bodies` is row-major with [`WATER_SURFACE_GRID_SIZE`]² cells, each
-    /// holding [`WATER_SURFACE_GRID_LAYERS`] `(surface, bed)` pairs. Positive
+    /// holding [`WATER_SURFACE_GRID_LAYERS`] eight-float body records
+    /// (surface, bed, kind, amplitude, angle, rapids, pad, pad). Positive
     /// surfaces are real water; negative surfaces are dry shore cells used
     /// only for wet edges; [`WATER_SURFACE_GRID_NONE`] means no body.
     /// The actual upload happens in `flush_pending_ubos`.
@@ -2742,10 +2762,10 @@ impl Renderer {
             self.water_surface_dirty = false;
         }
 
-        // Fog UBO. Underwater keeps a blue-tinted fog/ambient so submerged
-        // shots read as water rather than murky daylight.
+        // Fog UBO. Underwater keeps a teal fog/ambient so submerged shots
+        // read as shallow water rather than murky daylight.
         let (fog_color, ambient_color) = if self.sky_underwater {
-            ([0.05, 0.15, 0.35], [0.06, 0.14, 0.22])
+            (UNDERWATER_CLEAR, UNDERWATER_CLEAR)
         } else {
             (self.sky_fog, self.sky_ambient_color)
         };
@@ -2775,13 +2795,19 @@ impl Renderer {
 
         // Sky UBO: astronomical sun + moon, sky radiance and fog.
         let rt = self.raytrace_state;
+        // Underwater the air sky would leak stars and a blue palette through
+        // shoreline gaps. Draw a muted teal gradient instead, with the star
+        // field and sun disc suppressed; the water surface's Snell window
+        // still supplies the real sky for rays that leave through the top.
         let (zh, ho) = if self.sky_underwater {
-            ([0.02f32, 0.09, 0.20], [0.03, 0.13, 0.30])
+            ([0.07f32, 0.20, 0.18], [0.115, 0.31, 0.265])
         } else {
             (rt.sky_zenith, rt.sky_horizon)
         };
+        let sky_night = if self.sky_underwater { 0.0 } else { self.night_factor };
+        let sky_sun_vis = if self.sky_underwater { 0.0 } else { self.sun_visibility };
         let data = SkyUbo {
-            sun_dir_vis: [rt.sun_dir[0], rt.sun_dir[1], rt.sun_dir[2], self.sun_visibility],
+            sun_dir_vis: [rt.sun_dir[0], rt.sun_dir[1], rt.sun_dir[2], sky_sun_vis],
             sun_color: [
                 rt.sun_color[0],
                 rt.sun_color[1],
@@ -2795,8 +2821,14 @@ impl Renderer {
                 rt.moon_color[2],
                 rt.moon_angular_radius,
             ],
-            sky_ambient: [zh[0], zh[1], zh[2], self.night_factor],
+            sky_ambient: [zh[0], zh[1], zh[2], sky_night],
             fog_time: [ho[0], ho[1], ho[2], self.game_time],
+            underwater_pad: [
+                if self.sky_underwater { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+                0.0,
+            ],
         };
         if let Ok(slice) = self.sky_ubo.mapped_slice_mut() {
             let bytes: &[u8] = bytemuck::bytes_of(&data);

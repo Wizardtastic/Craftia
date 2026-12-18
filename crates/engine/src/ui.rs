@@ -3089,6 +3089,7 @@ impl crate::EngineApp {
             "Raytrace Quality" => self.config.raytrace_quality = new_val,
             "Shadow Softness" => self.config.raytrace_softness = new_val,
             "Reflections" => self.config.reflection_strength = new_val,
+            "Caustics" => self.config.caustics_strength = new_val,
             _ => {}
         }
     }
@@ -3106,6 +3107,7 @@ impl crate::EngineApp {
             "Raytrace Quality" => self.config.raytrace_quality,
             "Shadow Softness" => self.config.raytrace_softness,
             "Reflections" => self.config.reflection_strength,
+            "Caustics" => self.config.caustics_strength,
             "MSAA Samples" => match self.config.render.msaa_samples {
                 8 => 3.0,
                 4 => 2.0,

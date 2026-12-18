@@ -16,7 +16,7 @@
 //     glass/water/leaves, fully blocked by opaque geometry)
 //   * GGX-ish specular reflections for glossy surfaces
 //   * water reflections + ray-traced water-column refraction absorption
-//   * sun caustics under water, leaves subsurface backlight
+//   * refracted-sun/moon caustics traced through the animated water surface
 //   * single-scattering in-scatter along the view ray (light shafts)
 //
 // The sun/moon directions, radiance and sky palette come from the engine's
@@ -24,6 +24,27 @@
 
 const float ATLAS_TILES = 16.0;
 const float PI = 3.14159265359;
+// Beer–Lambert extinction per water voxel (exp(-0.35) ≈ 0.705 transmission),
+// shared by the shadow DDA and the water medium.
+const float WATER_ABSORPTION = 0.35;
+
+// ── Underwater participating medium ──────────────────────────────────────
+// Water is not just a dark filter. Light entering the surface scatters in the
+// volume, so an underwater view keeps its blue-green visibility instead of
+// falling to the black Beer's-law value used for shadow rays. The deep/shallow
+// colours are linear HDR, mixed by depth below the surface; extinction is per
+// block for the view volume. These values are tuned against the reference
+// shallow-water look (milky teal, readable banks, light shafts).
+const vec3 UNDERWATER_DEEP = vec3(0.006, 0.032, 0.045);
+const vec3 UNDERWATER_SHALLOW = vec3(0.075, 0.270, 0.210);
+// Ambient scatter is deliberately less saturated than the fog. Near walls
+// keep their own albedo instead of turning into a flat green sheet; the
+// distance haze supplies the saturated teal.
+const vec3 UNDERWATER_AMBIENT_COLOR = vec3(0.075, 0.165, 0.160);
+const float UNDERWATER_EXTINCTION = 0.045;
+const float UNDERWATER_AMBIENT = 1.35;
+const float UNDERWATER_FOG_DENSITY = 0.032;
+const float UNDERWATER_REFRACTION_ETA = 1.0 / 1.333;
 
 layout(constant_id = 0) const bool TILE_REMAP_ENABLED = false;
 
@@ -90,7 +111,8 @@ layout(set = 0, binding = 10) uniform EmissiveLights {
 
 // ── Local water-body grid (binding 11) ───────────────────────────────────
 // Header = (origin.x, origin.z, size, valid). Row-major cells, each with two
-// (surface, bed) layers ordered highest surface first:
+// body layers ordered highest surface first. Every layer carries its surface,
+// bed and the wave state used to trace refracted caustics:
 //   surface > 0 : real water body; caustics apply above bed and below surface
 //   surface < 0 : dry land within two blocks of water (wet-edge band only;
 //                 bed stores the fringe height)
@@ -99,9 +121,17 @@ layout(set = 0, binding = 10) uniform EmissiveLights {
 // ocean stay separate from the surface body instead of inheriting its depth.
 const float WATER_GRID_NONE = -1000.0;
 const int WATER_GRID_LAYERS = 2;
+// Two vec4s per body layer: (surface, bed, kind, amplitude) and
+// (angle, rapids, pad, pad). The CPU writes the same eight floats per layer.
+const int WATER_GRID_VEC4_PER_LAYER = 2;
+
+// Still water sits two 16x16 texture pixels below the top of its voxel (the
+// classic voxel-water level). The CPU bakes this into every body's surface, so
+// this constant is only needed for the legacy global-Y fallback below. The
+// generated water include (from the shared wave model) supplies it.
 layout(set = 0, binding = 11) readonly buffer WaterSurfaceGrid {
     vec4 header;
-    vec2 bodies[];
+    vec4 bodies[];
 } water_grid;
 
 const uint BLOCK_KIND_AIR        = 0u;
@@ -160,12 +190,6 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-vec3 hash32(vec2 p) {
-    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yxz + 33.33);
-    return fract((p3.xxy + p3.yzz) * p3.zyx);
-}
-
 // ── Voxel grid access ─────────────────────────────────────────────────────
 bool grid_contains(vec3 p) {
     vec3 rel = p - rt.grid_origin.xyz;
@@ -191,6 +215,12 @@ struct LocalWater {
     float caustic_surface;
     float bed_surface;
     float wet_surface;
+    // Wave state of the body above the fragment, used to trace the refracted
+    // light through the same surface the mesher displaces.
+    uint wave_kind;
+    float wave_amp;
+    float wave_angle;
+    float wave_rapids;
     bool actual_water;
     bool wet;
 };
@@ -203,6 +233,10 @@ LocalWater local_water(vec3 p) {
     w.caustic_surface = 0.0;
     w.bed_surface = 0.0;
     w.wet_surface = 0.0;
+    w.wave_kind = 0u;
+    w.wave_amp = 0.0;
+    w.wave_angle = 0.0;
+    w.wave_rapids = 0.0;
     w.actual_water = false;
     w.wet = false;
     if (water_grid.header.w < 0.5) {
@@ -213,11 +247,13 @@ LocalWater local_water(vec3 p) {
     if (cell.x < 0 || cell.y < 0 || cell.x >= size || cell.y >= size) {
         return w;
     }
-    int base = (cell.y * size + cell.x) * WATER_GRID_LAYERS;
+    int base = (cell.y * size + cell.x)
+             * (WATER_GRID_LAYERS * WATER_GRID_VEC4_PER_LAYER);
     float best_caustic = 1e9;
     float best_wet_dist = 1e9;
     for (int i = 0; i < WATER_GRID_LAYERS; i++) {
-        vec2 body = water_grid.bodies[base + i];
+        vec4 body = water_grid.bodies[base + i * WATER_GRID_VEC4_PER_LAYER];
+        vec4 wave = water_grid.bodies[base + i * WATER_GRID_VEC4_PER_LAYER + 1];
         if (body.x <= WATER_GRID_NONE + 1.0) {
             continue;
         }
@@ -242,6 +278,10 @@ LocalWater local_water(vec3 p) {
             w.actual_water = true;
             w.caustic_surface = surface;
             w.bed_surface = bed;
+            w.wave_kind = uint(body.z + 0.5);
+            w.wave_amp = body.w;
+            w.wave_angle = wave.x;
+            w.wave_rapids = wave.y;
         }
         float d = abs(p.y - (surface - 0.05));
         if (d < 0.55 && d < best_wet_dist) {
@@ -377,7 +417,7 @@ TraceHit trace_voxels(vec3 origin, vec3 dir, float max_dist, int max_steps,
                 break;
             } else if (m.kind == BLOCK_KIND_WATER) {
                 // Beer absorption through every water cell crossed.
-                r.transmittance *= exp(-0.35);
+                r.transmittance *= exp(-WATER_ABSORPTION);
                 r.water = true;
             } else if (m.kind == BLOCK_KIND_FOLIAGE) {
                 // Leaves dapple sunlight instead of blocking it entirely.
@@ -691,15 +731,88 @@ vec3 face_normal(vec3 view_dir) {
 // emitted from the same expression tree, so the two cannot drift by hand.
 #include "water_wave.generated.glsl"
 
-// Analytic normal of the same wave field (central difference).
+// Analytic surface of the same wave field: height plus a finite-difference
+// normal. `e` is the sampling distance. The visible surface uses a smoothed
+// normal; the caustic trace uses a finer one that resolves the short waves
+// which actually focus light.
+vec3 water_wave_surface(vec2 q, uint kind, float amp, float angle,
+                        float rapids, float t, float e, out float height) {
+    if (amp <= 0.0) {
+        height = 0.0;
+        return vec3(0.0, 1.0, 0.0);
+    }
+    height = water_wave_height(kind, amp, angle, rapids, q, t);
+    float hx = water_wave_height(kind, amp, angle, rapids, q + vec2(e, 0.0), t);
+    float hz = water_wave_height(kind, amp, angle, rapids, q + vec2(0.0, e), t);
+    return normalize(vec3(-(hx - height) / e, 1.0, -(hz - height) / e));
+}
+
 vec3 water_wave_normal(vec3 wp, uint kind, float amp, float angle,
                        float rapids, float t) {
-    if (amp <= 0.0) return vec3(0.0, 1.0, 0.0);
-    float e = 0.12;
-    float h0 = water_wave_height(kind, amp, angle, rapids, wp.xz, t);
-    float hx = water_wave_height(kind, amp, angle, rapids, wp.xz + vec2(e, 0.0), t);
-    float hz = water_wave_height(kind, amp, angle, rapids, wp.xz + vec2(0.0, e), t);
-    return normalize(vec3(-(hx - h0) / e, 1.0, -(hz - h0) / e));
+    float height;
+    return water_wave_surface(wp.xz, kind, amp, angle, rapids, t, 0.12, height);
+}
+
+// ── Refracted-light caustics ─────────────────────────────────────────────
+// The terrain is not textured with a caustic pattern. For every submerged
+// fragment we trace the sun/moon ray that enters the water above it, refract
+// it through the actual wave surface, and measure how tightly the refracted
+// rays converge on the bed. That convergence is the caustic.
+const float CAUSTIC_ETA = 1.0 / 1.333;
+const float CAUSTIC_MIN_FOCUS = 0.25;
+const float CAUSTIC_MAX_FOCUS = 3.0;
+
+// One ray entering the water at q. The surface height and normal come from
+// the same analytic field the mesher displaces, so the focus belongs to the
+// visible surface. Returns where the refracted ray crosses the fragment's
+// horizontal plane.
+vec2 caustic_bed_hit(vec2 q, float surface_y, float plane_y, vec3 light_dir,
+                     LocalWater w, float t, float e) {
+    float height;
+    vec3 n = water_wave_surface(q, w.wave_kind, w.wave_amp, w.wave_angle,
+                                w.wave_rapids, t, e, height);
+    vec3 refracted = refract(-light_dir, n, CAUSTIC_ETA);
+    if (dot(refracted, refracted) < 1e-4) {
+        refracted = -light_dir;
+    }
+    float distance = (surface_y + height - plane_y) / max(refracted.y, 0.08);
+    return q + refracted.xz * distance;
+}
+
+// Differential ray trace. The ratio between a patch of water surface and the
+// patch of bed its light lands on is the caustic magnification. Three
+// neighbouring rays measure the 2D Jacobian of that map; 1/J is the light
+// concentration (1 = unfocused, >1 = focus, <1 = shadow).
+float caustic_focus(vec3 p, float surface_y, vec3 light_dir, LocalWater w,
+                    float t, float eps) {
+    if (w.wave_amp <= 0.0) {
+        return 1.0;
+    }
+    vec3 flat_t = refract(-light_dir, vec3(0.0, 1.0, 0.0), CAUSTIC_ETA);
+    if (dot(flat_t, flat_t) < 1e-4) {
+        return 1.0;
+    }
+    // Start on the flat-refracted ray, then correct the entry point with the
+    // local wave normal so the traced ray lands on this fragment.
+    vec2 q = p.xz - flat_t.xz * ((surface_y - p.y) / max(flat_t.y, 0.08));
+    vec2 land = caustic_bed_hit(q, surface_y, p.y, light_dir, w, t, eps);
+    q += p.xz - land;
+
+    vec2 b0 = caustic_bed_hit(q, surface_y, p.y, light_dir, w, t, eps);
+    // Iterate the entry point once more; the first correction still leaves a
+    // residual on steep waves, and the second step is cheap (one extra ray).
+    q += p.xz - b0;
+    b0 = caustic_bed_hit(q, surface_y, p.y, light_dir, w, t, eps);
+    vec2 bx = caustic_bed_hit(q + vec2(eps, 0.0), surface_y, p.y,
+                              light_dir, w, t, eps);
+    vec2 bz = caustic_bed_hit(q + vec2(0.0, eps), surface_y, p.y,
+                              light_dir, w, t, eps);
+    float area = abs((bx.x - b0.x) * (bz.y - b0.y)
+                   - (bx.y - b0.y) * (bz.x - b0.x)) / (eps * eps);
+    // A fold makes the area arbitrarily small; cap the singularity so one
+    // filament cannot become a clipped white sheet.
+    float magnification = 1.0 / max(area, 1.0 / CAUSTIC_MAX_FOCUS);
+    return clamp(magnification, CAUSTIC_MIN_FOCUS, CAUSTIC_MAX_FOCUS);
 }
 
 float fresnel_schlick(float cos_theta, float f0) {
@@ -707,6 +820,11 @@ float fresnel_schlick(float cos_theta, float f0) {
 }
 
 void main() {
+    // Screen-space footprint of this pixel in world units. Sampled before any
+    // divergent branch so the caustic differential step follows the real
+    // pixel footprint (including grazing angles), not a view-distance guess.
+    float world_footprint = length(fwidth(frag_world_pos));
+
     uint actual_tile = frag_tile;
     if (TILE_REMAP_ENABLED) {
         actual_tile = tile_remap.map[frag_tile];
@@ -752,17 +870,32 @@ void main() {
     // Follow the local water bodies (lake/river/cave surfaces). If the grid
     // is not valid yet (first frame), keep the legacy global fallback.
     LocalWater local = local_water(frag_world_pos);
+    bool underwater_view = refl.proj_misc.z > 0.5;
+    // The camera's own body gives the local surface height even for pixels on
+    // a bank above the waterline, where `local` would not report a body.
+    LocalWater cam_water = underwater_view ? local_water(cam.cam_pos_and_maxdist.xyz) : local;
+    float cam_surface = cam_water.actual_water
+        ? cam_water.caustic_surface
+        : water_y - WATER_SURFACE_INSET;
     if (water_grid.header.w < 0.5) {
-        local.caustic_surface = water_y;
-        local.wet_surface = water_y;
+        // Legacy fallback for the first frame, before the grid is uploaded.
+        // Real bodies already carry the inset from the CPU.
+        local.caustic_surface = water_y - WATER_SURFACE_INSET;
+        local.wet_surface = water_y - WATER_SURFACE_INSET;
+        local.wave_kind = 0u;
+        local.wave_amp = 0.0;
+        local.wave_angle = 0.0;
+        local.wave_rapids = 0.0;
         local.actual_water = true;
         local.wet = true;
+        cam_surface = water_y - WATER_SURFACE_INSET;
     }
 
     vec3 cam_pos = cam.cam_pos_and_maxdist.xyz;
     vec3 to_eye = cam_pos - frag_world_pos;
     float view_dist = length(to_eye);
     vec3 v = to_eye / max(view_dist, 1e-4);
+    float cam_depth = max(cam_surface - cam_pos.y, 0.0);
     // Water surfaces are displaced at 1 m vertices, so the geometric face
     // normal is constant per triangle and produces visible triangular flashes
     // in the sun/reflection path. Use the analytic normal of the wave field
@@ -781,6 +914,7 @@ void main() {
     float sun_vis = clamp(rt.sun_dir_vis.w, 0.0, 1.0);
     float sun_ndl = max(dot(n, sun_dir), 0.0);
     float moon_ndl = max(dot(n, moon_dir), 0.0);
+    float moon_up = smoothstep(0.02, 0.18, moon_dir.y);
 
     // Static per-pixel hash: only used to break up rough reflections. It must
     // not include time, or every ray-traced term shimmers between frames.
@@ -793,26 +927,172 @@ void main() {
     if (sun_vis > 0.001 && sun_ndl > 0.0) {
         sun_shadow = soft_visibility(frag_world_pos, n, sun_dir, sun_ang);
     }
-    float moon_shadow = 1.0;
-    // Moonlight is much dimmer than sunlight; at the low preset skip its
-    // soft-visibility march rather than paying a second full shadow trace.
-    if (moon_ndl > 0.0 && !low_quality) {
-        moon_shadow = soft_visibility(frag_world_pos, n, moon_dir,
-                                      max(rt.moon_color_radius.a, shadow_softness));
+    float moon_shadow = 0.0;
+    // Moonlight is much dimmer than sunlight; at the low preset use one hard
+    // ray instead of the full soft-visibility march. It is still a real
+    // occlusion test, so the night caustic cannot shine through the canyon.
+    if (moon_ndl > 0.0) {
+        if (!low_quality) {
+            moon_shadow = soft_visibility(frag_world_pos, n, moon_dir,
+                                          max(rt.moon_color_radius.a, shadow_softness));
+        } else {
+            TraceHit moon_hit = trace_voxels(frag_world_pos + n * 0.02,
+                                             moon_dir, 72.0, 48, false);
+            moon_shadow = moon_hit.hit ? 0.0 : moon_hit.transmittance;
+        }
     }
-    vec3 direct = rt.sun_color_radius.rgb * sun_ndl * sun_vis * sun_shadow;
-    direct += rt.moon_color_radius.rgb * moon_ndl * moon_shadow;
+
+    // ── Ray-traced refracted caustics ────────────────────────────────────
+    // The terrain is not textured with a caustic pattern. The direct sun/moon
+    // term is scaled by how tightly the refracted rays converge on this
+    // fragment, traced through the same wave surface the mesher displaces.
+    // `caustics_amount` is only a contrast control around the physical 1.0.
+    float caustic_sun = 1.0;
+    float caustic_moon = 1.0;
+    float caustic_ambient = 1.0;
+    if (!is_water_block && caustics_amount > 0.0 && local.actual_water &&
+            frag_world_pos.y < local.caustic_surface) {
+        vec3 caustic_dir = sun_dir;
+        float source_up = smoothstep(0.04, 0.22, sun_dir.y);
+        float source_vis = sun_vis;
+        float sharpness = 1.0;
+        float source_reach = sun_shadow;
+        bool use_moon = false;
+        bool use_sky = false;
+        if (sun_vis * max(sun_dir.y, 0.0) < 0.02 && moon_up > 0.02) {
+            caustic_dir = moon_dir;
+            source_up = smoothstep(0.04, 0.22, moon_dir.y);
+            source_vis = 1.0;
+            sharpness = 0.85;
+            source_reach = moon_shadow;
+            use_moon = true;
+        } else if (sun_vis * max(sun_dir.y, 0.0) < 0.02) {
+            // A broad overcast/starlit sky has almost no focusing power.
+            // Keep a faint trace on shallow beds, never a painted night web.
+            caustic_dir = vec3(0.0, 1.0, 0.0);
+            source_up = 1.0;
+            source_vis = 1.0;
+            sharpness = 0.12;
+            source_reach = 1.0;
+            use_sky = true;
+        }
+        float depth = local.caustic_surface - frag_world_pos.y;
+        // A broad sky is a weak focus and loses its pattern with depth; use a
+        // smooth fade rather than a hard depth cutoff.
+        float sky_depth = 1.0 - smoothstep(10.0, 16.0, depth);
+        // A horizontal-plane caustic is only meaningful on a surface that
+        // faces the sky; applying it to a vertical wall would paint a texture,
+        // not project focused light.
+        float sky_face = smoothstep(0.05, 0.35, n.y);
+        // The pixel footprint is also the differential step: at distance one
+        // pixel covers several ripples, so the Jacobian averages them instead
+        // of letting the focus sparkle. The floor keeps the step from
+        // collapsing when the surface is almost edge-on.
+        float eps = clamp(world_footprint * 3.0 + 0.04, 0.16, 0.24);
+        // Skip the trace where the source cannot reach: a 20 m-deep night
+        // seabed has no visible caustics, and the rays are not free. The
+        // contribution fades smoothly before the skip threshold.
+        float reach_fade = smoothstep(0.005, 0.04, source_reach);
+        bool trace_ok = source_reach > 0.005 && source_up > 0.0 &&
+                        (!use_sky || sky_depth > 0.0);
+        if (trace_ok) {
+            float focus = caustic_focus(frag_world_pos, local.caustic_surface,
+                                        caustic_dir, local, water_time, eps);
+            float amount = mix(1.0, focus, caustics_amount * sharpness
+                                          * source_vis * source_up * reach_fade);
+            if (use_moon) {
+                caustic_moon = amount;
+            } else if (use_sky) {
+                caustic_ambient = 1.0 + (amount - 1.0) * 0.35
+                                       * sky_depth * sky_face;
+            } else {
+                caustic_sun = amount;
+            }
+        }
+
+        // Shadowed, up-facing submerged rock still sees the rippled sky. A
+        // broad source focuses softly, so use a larger differential step and a
+        // much lower contrast than the direct sun; this fills the shaded bed
+        // without turning walls into a second painted net.
+        if (!use_sky && depth < 16.0 && sky_face > 0.001) {
+            float shadow_weight = 1.0 - smoothstep(0.02, 0.12, source_reach);
+            if (shadow_weight > 0.01) {
+                // The sky is a broad source: integrate over a wider patch of
+                // surface than the direct sun, which softens the focus.
+                float sky_eps = max(eps, 0.24);
+                float sky_focus = caustic_focus(frag_world_pos,
+                                                local.caustic_surface,
+                                                vec3(0.0, 1.0, 0.0), local,
+                                                water_time, sky_eps);
+                float sky_amount = mix(1.0, sky_focus,
+                                       caustics_amount * 0.22);
+                caustic_ambient = mix(1.0, sky_amount,
+                                      shadow_weight * sky_depth * sky_face);
+            }
+        }
+    }
+
+    vec3 direct = rt.sun_color_radius.rgb * sun_ndl * sun_vis * sun_shadow
+                * caustic_sun;
+    direct += rt.moon_color_radius.rgb * moon_ndl * moon_shadow * caustic_moon;
 
     // ── Ray-traced ambient occlusion + sky GI ────────────────────────────
     vec3 ambient = sky_ambient_raytraced(frag_world_pos, n);
     ambient *= rt.params.z;
+    // Only the sky GI is focused by the sky trace. The underwater scatter is
+    // a visibility term that includes a night floor; modulating that would be
+    // a painted pattern, not skylight.
+    ambient *= caustic_ambient;
+
+    // ── Underwater volume scatter ────────────────────────────────────────
+    // The shadow/GI rays use Beer absorption to stay physically correct for
+    // direct visibility, but that alone leaves submerged faces black. Real
+    // water scatters the light it absorbs, so add a depth-dependent teal
+    // ambient term for the whole submerged view. Walls receive a little less
+    // than up-facing surfaces, which keeps the block silhouettes readable
+    // without flattening the scene.
+    vec3 underwater_ambient = vec3(0.0);
+    // Only submerged fragments get the volume ambient. The camera being
+    // underwater does not mean a bank above the waterline is in the medium;
+    // tinting those fragments teal flattened bright grass and sand. This is
+    // also the fix for a bank seen from above the surface: the scatter exists
+    // around the fragment whether or not the eye is inside the water body.
+    if (local.actual_water && frag_world_pos.y < local.caustic_surface) {
+        float depth = max(local.caustic_surface - frag_world_pos.y, 0.0);
+        float sun_reach = exp(-WATER_ABSORPTION * depth / max(sun_dir.y, 0.22))
+                        * clamp(rt.sun_dir_vis.w, 0.0, 1.0);
+        float moon_reach = exp(-WATER_ABSORPTION * depth / max(moon_dir.y, 0.22))
+                         * smoothstep(0.0, 0.15, moon_dir.y);
+        float up_face = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        vec3 scatter = mix(UNDERWATER_DEEP, UNDERWATER_AMBIENT_COLOR,
+                           exp(-depth * UNDERWATER_EXTINCTION));
+        underwater_ambient = scatter * UNDERWATER_AMBIENT
+            * (0.55 + 0.45 * up_face)
+            * (0.16 + 0.84 * sun_reach + 0.40 * moon_reach);
+        // Moonless night still has a visible blue ambient in real water (sky
+        // and starlight scatter). Without this floor a submerged bank reads as
+        // a hole cut out of the world. It disappears once the sun is up.
+        float night_floor = 1.0 - smoothstep(0.0, 0.15, sun_dir.y);
+        underwater_ambient += vec3(0.055, 0.115, 0.155) * night_floor
+            * (0.50 + 0.50 * up_face);
+    }
 
     // ── Dynamic emissive block lights (torches, lava, glowstone) ─────────
     // Direct point lights with ray-traced occlusion: these produce smooth,
     // physically-shaped pools of light instead of sparse gather-ray hits.
     vec3 emissive_light = sample_emissive_lights(frag_world_pos, n, 1);
 
-    vec3 lighting = direct + ambient + emissive_light;
+    // A small starlight floor for every solid face. The sky-GI ray is often
+    // fully occluded inside a shoreline bank, so its side faces went pure
+    // black at night even under a clear, starry sky. This is deliberately
+    // much weaker than the submerged scatter and is zero during the day.
+    vec3 lighting = direct + ambient + emissive_light + underwater_ambient;
+    if (!is_water_block) {
+        float night_air = 1.0 - smoothstep(0.0, 0.15, sun_dir.y);
+        float up_face = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+        lighting += vec3(0.020, 0.032, 0.055) * night_air
+                  * (0.35 + 0.65 * up_face);
+    }
 
     // ── Specular reflection (ray traced) ─────────────────────────────────
     float gloss = (1.0 - roughness) * clamp(rt.params.x, 0.0, 1.0);
@@ -840,7 +1120,70 @@ void main() {
 
     // ── Water: ray-traced reflection + refraction absorption ─────────────
     float out_alpha = tex.a;
-    if (is_water_block && refl.proj_misc.z < 0.5) {
+    // Classify a water face by its own body's surface, not the camera's: a
+    // face in a higher/lower stream is still submerged in that body. Only a
+    // face above its own surface (the lip of a fall) uses the air water path.
+    bool water_face_submerged = local.actual_water
+        ? frag_world_pos.y <= local.caustic_surface + 0.02
+        : frag_world_pos.y <= cam_surface + 0.02;
+    if (is_water_block && underwater_view && water_face_submerged) {
+        if (abs(n.y) > 0.2) {
+        // Seen from below the surface. Inside the critical angle the surface
+        // is a bright Snell's window onto the sky; outside it total internal
+        // reflection turns the surface into a mirror of the teal water body.
+        // This is what makes an underwater shot read as water rather than a
+        // dark ceiling, and it matches the shallow-water reference.
+        vec3 wn = water_wave_normal(frag_world_pos, water_kind, water_amp,
+                                    water_angle, water_rapids, water_time);
+        if (wn.y < 0.0) wn = -wn;
+        float cos_i = clamp(dot(-v, wn), 0.0, 1.0);
+        vec3 refracted = refract(-v, wn, UNDERWATER_REFRACTION_ETA);
+        bool window = dot(refracted, refracted) > 0.01;
+        float window_mask = window ? smoothstep(0.56, 0.74, cos_i) : 0.0;
+
+        // Refraction through the moving surface bends the sky; the wave slope
+        // keeps the window from looking like a hole cut in the world.
+        vec3 rd = normalize(refracted + vec3(wn.x, 0.0, wn.z) * 0.18);
+        vec3 sky = window ? sky_radiance(rd) : vec3(0.0);
+        // Keep the window bright but not clipped to flat white; a trace of
+        // the water tile makes it read as a surface.
+        vec3 surface_col = mix(UNDERWATER_SHALLOW * 0.55,
+                               sky * vec3(0.42, 0.72, 0.58), window_mask);
+        surface_col += albedo * vec3(0.10, 0.32, 0.42) * window_mask * 0.40;
+        // A thin bright rim marks the edge of the window where refraction is
+        // strongest; it is the underwater equivalent of a waterline glint.
+        float rim = exp(-pow((cos_i - 0.61) / 0.10, 2.0));
+        surface_col += UNDERWATER_SHALLOW * rim * 0.55;
+        // Sun/moon glitter on the underside of the surface.
+        if (window) {
+            vec3 glint_dir = normalize(refracted);
+            float sun_glint = pow(max(dot(glint_dir, sun_dir), 0.0), 96.0);
+            float moon_glint = pow(max(dot(glint_dir, moon_dir), 0.0), 96.0);
+            surface_col += rt.sun_color_radius.rgb * sun_glint * sun_vis * 0.40;
+            surface_col += rt.moon_color_radius.rgb * moon_glint * 0.15;
+        }
+        // Outside the window, reflect the illuminated water below.
+        vec3 tir_col = UNDERWATER_SHALLOW * 0.34
+                     + rt.moon_color_radius.rgb * 0.06;
+        surface_col = mix(surface_col, tir_col, 1.0 - window_mask);
+
+        tinted = surface_col;
+        // Keep the window readable instead of letting the bright sky pass
+        // dilute it through a half-transparent quad.
+        out_alpha = clamp(0.86 + 0.10 * window_mask, 0.0, 1.0);
+        } else {
+            // Vertical water faces seen from inside the body (a shoreline step
+            // or the side of a waterfall). They are not a Snell window: keep
+            // the water tile visible so a waterfall reads as water, but light
+            // it with the same depth-attenuated scatter as the bank. An
+            // unlit wall stayed bright at midnight and let the sky through.
+            vec3 water_wall = albedo * vec3(0.12, 0.42, 0.72) * 1.6;
+            vec3 wall_tint = mix(water_wall, UNDERWATER_AMBIENT_COLOR * 1.1, 0.65);
+            tinted = wall_tint * (0.20 + 1.20 * length(underwater_ambient))
+                   + underwater_ambient * 0.80;
+            out_alpha = 1.0;
+        }
+    } else if (is_water_block) {
         float t = water_time;
         // `n` was already replaced with the analytic wave normal on up-facing
         // water above. Do not recompute or mix it with the faceted geometry
@@ -903,17 +1246,8 @@ void main() {
                      clamp(amount, 0.0, 1.0));
     }
 
-    // ── Sun caustics on submerged terrain ────────────────────────────────
-    if (!is_water_block && caustics_amount > 0.0 && local.actual_water &&
-            frag_world_pos.y < local.caustic_surface) {
-        float depth_below = local.caustic_surface - frag_world_pos.y;
-        float depth_attenuation = clamp(1.0 - depth_below / 4.0, 0.0, 1.0);
-        float pattern = sin(frag_world_pos.x * 0.6 + rt.params.w * 1.3)
-                      * cos(frag_world_pos.z * 0.6 - rt.params.w * 0.9);
-        float glare = max(pattern, 0.0) * depth_attenuation * caustics_amount
-                    * sun_shadow * sun_vis;
-        tinted += glare * rt.sun_color_radius.rgb * 0.10;
-    }
+    // Caustics are already folded into `direct` above by tracing the
+    // refracted sun/moon rays; there is no separate additive light term here.
 
     // ── Wet edge ─────────────────────────────────────────────────────────
     if (wet_edge_amount > 0.0 && !is_water_block && local.wet) {
@@ -926,6 +1260,57 @@ void main() {
         if (wet_rgb == vec3(0.0)) wet_rgb = vec3(0.85, 0.92, 1.0);
         tinted += wet_rgb * wetness * wet_edge_amount * 0.10
                 * dot(lighting, vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    // ── Underwater in-scatter + god rays ─────────────────────────────────
+    // The scientific fog path is tuned for hundreds of blocks of air. Inside
+    // a water body the view is only tens of blocks, and the medium scatters
+    // strongly, so use a dedicated exponential path with a teal palette and
+    // surface-projected shafts. Without this the waterline and banks faded to
+    // black, which is what made submerged faces look missing.
+    if (underwater_view) {
+        float frag_depth = local.actual_water
+            ? max(local.caustic_surface - frag_world_pos.y, 0.0)
+            : 0.0;
+        // Above the waterline the view ray only crosses water up to the
+        // surface; below it, the whole segment is in the medium.
+        float path = view_dist;
+        if (frag_world_pos.y > cam_surface && v.y > 0.001) {
+            path = min(path, cam_depth / v.y);
+        }
+        float fog_amount = 1.0 - exp(-path * UNDERWATER_FOG_DENSITY);
+        vec3 scatter = mix(UNDERWATER_DEEP, UNDERWATER_SHALLOW,
+                           exp(-frag_depth * UNDERWATER_EXTINCTION));
+
+        float shaft = 0.0;
+        if (sun_vis > 0.001) {
+            vec3 mid = mix(frag_world_pos, cam_pos, 0.5);
+            float mid_depth = max(cam_surface - mid.y, 0.0);
+            // Default quality still pays for the underwater look, so use a
+            // single shadow ray there instead of skipping shafts entirely.
+            float vis = low_quality
+                ? trace_voxels(mid, sun_dir, 72.0, 48, false).transmittance
+                : soft_visibility(mid, -sun_dir, sun_dir, sun_ang * 3.0);
+            float sun_path = mid_depth / max(sun_dir.y, 0.20);
+            // The shaft is the shadow-ray transmittance itself. The old
+            // fold-texture modulation was what painted diagonal wedges over
+            // the water; the in-scatter now varies only with real occlusion
+            // and depth.
+            shaft = clamp(vis * exp(WATER_ABSORPTION * sun_path), 0.0, 1.0);
+        }
+        // The medium only glows as much as the light that enters it. Without
+        // this factor the fog kept a flat daytime teal at midnight.
+        float medium_light = 0.045
+            + 0.60 * sun_vis * smoothstep(0.0, 0.35, sun_dir.y)
+            + 0.10 * moon_up * smoothstep(0.0, 0.20, moon_dir.y);
+        vec3 haze = scatter * medium_light * (0.55 + 0.45 * shaft);
+        haze += vec3(0.010, 0.028, 0.038)
+              * (1.0 - smoothstep(0.0, 0.15, sun_dir.y));
+        haze += rt.sun_color_radius.rgb * sun_vis * shaft * 0.045;
+        haze += rt.moon_color_radius.rgb * 0.05 * smoothstep(0.0, 0.2, moon_dir.y);
+        tinted = mix(tinted, haze, clamp(fog_amount, 0.0, 0.90));
+        out_color = vec4(max(tinted, vec3(0.0)), out_alpha);
+        return;
     }
 
     // ── Aerial perspective + single-scattered light shafts ───────────────

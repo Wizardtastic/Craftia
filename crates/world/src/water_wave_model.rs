@@ -133,6 +133,13 @@ pub struct OceanWave {
 pub const WATER_TAU: f32 = 6.283_185_5;
 pub const WATER_G: f32 = 9.81;
 
+/// Classic voxel-water inset: the surface sits two 16×16 texture pixels
+/// below the top of its highest voxel. Shared with the CPU surface and the
+/// generated GLSL include used by the shader's legacy fallback.
+pub const WATER_SURFACE_INSET_PX: u32 = 2;
+/// [`WATER_SURFACE_INSET_PX`] in blocks (`0.125`).
+pub const WATER_SURFACE_INSET: f32 = WATER_SURFACE_INSET_PX as f32 / 16.0;
+
 /// Six swells spread over roughly a half-turn of headings. Comparable weights
 /// keep any one train from reading as a row of parallel ridges; the shortest
 /// pair adds the small-scale chop that was missing from the old four-wave

@@ -29,7 +29,8 @@ pub use atlas::{build_atlas_with_textures, Atlas};
 pub use hot_reload::{compile_shader, FileWatcher, HotReloadEvent};
 pub use renderer::{
     ChunkUpload, CullStats, FrameInput, GpuTimings, MeshPass, Renderer, RendererConfig,
-    WATER_SURFACE_GRID_LAYERS, WATER_SURFACE_GRID_NONE, WATER_SURFACE_GRID_SIZE,
+    WATER_SURFACE_GRID_FLOATS_PER_LAYER, WATER_SURFACE_GRID_LAYERS,
+    WATER_SURFACE_GRID_NONE, WATER_SURFACE_GRID_SIZE,
 };
 pub use texture::AtlasTexture;
 pub use ui::{FontAtlas, GraphStyle, UiDrawData, UiVertex};

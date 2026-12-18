@@ -36,6 +36,7 @@ fn emit_glsl() -> String {
          // Do not edit by hand; edit the shared wave model instead.\n\
          const float WATER_TAU = {WATER_TAU:?};\n\
          const float WATER_G = {WATER_G:?};\n\
+         const float WATER_SURFACE_INSET = {WATER_SURFACE_INSET:?};\n\
          float water_wave_height(uint kind, float amplitude, float angle,\n\
                                  float rapids, vec2 p, float t) {{\n\
              float x = p.x;\n\

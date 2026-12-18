@@ -31,7 +31,10 @@ void main() {
     vec2 uv = frag_uv;
 
     vec3 hdr = texture(scene_color, uv).rgb;
-    hdr *= push.params.x;
+    // The water column loses a lot of direct light; a mild exposure lift
+    // restores the bright shallow-water look without changing dry scenes.
+    float exposure = push.params.x * (1.0 + 0.45 * push.params.w);
+    hdr *= exposure;
 
     // Bloom: extract bright HDR pixels and blur sparsely.
     vec2 texel = 1.0 / vec2(textureSize(scene_color, 0));
@@ -49,7 +52,7 @@ void main() {
         );
         for (int d = 0; d < 4; d++) {
             vec2 sample_uv = uv + offsets[d] * texel;
-            vec3 s = texture(scene_color, sample_uv).rgb * push.params.x;
+            vec3 s = texture(scene_color, sample_uv).rgb * exposure;
             s = max(s - vec3(BLOOM_THRESHOLD), vec3(0.0));
             bloom += s * weight;
         }
@@ -65,10 +68,14 @@ void main() {
     color *= clamp(vignette, 0.0, 1.0);
 
     if (push.params.w > 0.5) {
-        float depth_factor = 1.0 - smoothstep(0.05, 0.3, frag_uv.y);
-        vec3 water_color = vec3(0.02, 0.05, 0.15) * 2.0;
-        color.rgb = mix(color.rgb, water_color, 0.3 * depth_factor);
-        color.rgb = mix(color.rgb, vec3(0.1, 0.2, 0.4), 0.15);
+        // Underwater grade: lift the crushed blacks and pull the scene toward
+        // a shallow teal. The in-scatter in chunk.frag does the heavy lifting;
+        // this keeps the remaining contrast readable and unifies the image
+        // without crushing the sun shafts.
+        color.rgb = color.rgb * 0.97 + vec3(0.006, 0.020, 0.018);
+        // One tone-mapped sRGB tint, not a copy of chunk.frag's linear
+        // in-scatter palette: the shader already owns the medium colour.
+        color.rgb = mix(color.rgb, vec3(0.17, 0.42, 0.35), 0.13);
     }
 
     out_color = vec4(color, 1.0);

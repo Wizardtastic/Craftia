@@ -15,8 +15,8 @@ use voxel_core::{
 
 use crate::schematic::{SchematicEntity, SchematicId};
 use crate::water::{
-    column_from_meta, infer_kind, WaterColumn, WaterColumnMeta, WaterKind, WaterSample,
-    WaterVertexInfo, MAX_FLOW_SPEED,
+    column_from_meta, infer_kind, water_vertex_info_from_bodies, WaterColumn, WaterColumnMeta,
+    WaterKind, WaterSample, WaterVertexInfo, MAX_FLOW_SPEED,
 };
 use crate::{chunk::Chunk, gen::TerrainGenerator, registry::BlockRegistry};
 
@@ -111,7 +111,10 @@ fn normalize_water_bodies(mut bodies: Vec<WaterColumn>) -> Vec<WaterColumn> {
     let mut out: Vec<WaterColumn> = Vec::with_capacity(bodies.len());
     for body in bodies {
         if let Some(last) = out.last_mut() {
-            if body.surface_y >= last.bed_y - WATER_BODY_EPS {
+            // `surface_y` carries the two-pixel inset, but connectivity is a
+            // property of the raw voxel runs: a lower run that fills its top
+            // voxel up to the upper run's bed is part of the same body.
+            if body.top_y() >= last.bed_y - WATER_BODY_EPS {
                 last.bed_y = last.bed_y.min(body.bed_y);
                 continue;
             }
@@ -231,43 +234,7 @@ impl ChunkMeshSnapshot {
             .get(&IVec2::new(x, z))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if self.sample(x, y + 1, z) == water_id {
-            let body = bodies
-                .iter()
-                .find(|c| y as f32 >= c.bed_y - 0.001 && (y as f32) < c.surface_y - 0.001);
-            return WaterVertexInfo {
-                kind: body.map(|c| c.kind.as_u8()).unwrap_or(0),
-                fill: 255,
-                surface: false,
-                ..Default::default()
-            };
-        }
-        if bodies.is_empty() {
-            return WaterVertexInfo {
-                fill: 255,
-                surface: true,
-                ..Default::default()
-            };
-        }
-        let Some(column) = bodies
-            .iter()
-            .find(|c| (c.surface_y - 0.001).floor() as i32 == y)
-        else {
-            return WaterVertexInfo {
-                fill: 255,
-                surface: true,
-                ..Default::default()
-            };
-        };
-        WaterVertexInfo {
-            kind: column.kind.as_u8(),
-            fill: (column.fill * 255.0).round().clamp(0.0, 255.0) as u8,
-            amplitude: (column.wave_amplitude() * 32.0).clamp(0.0, 255.0) as u8,
-            flow_angle: crate::water::pack_angle(column.flow_angle),
-            flow_speed: crate::water::pack_unit(column.flow_speed / MAX_FLOW_SPEED),
-            rapids: crate::water::pack_unit(column.rapids),
-            surface: true,
-        }
+        water_vertex_info_from_bodies(y, self.sample(x, y + 1, z) == water_id, bodies)
     }
 
     /// Content hash of a section's meshing input. The old path performed 1000
@@ -966,11 +933,14 @@ impl World {
     /// Fill a row-major `size x size` grid of local water bodies for the
     /// chunk shader's caustics / wet-edge shader path.
     ///
-    /// Each cell contains [`crate::water::WATER_SURFACE_LAYERS`] layers of
-    /// `(surface, bed)` pairs. Positive surface values are real water bodies;
-    /// negative surfaces mark dry wet-edge fringe cells (the bed stores the
-    /// fringe height). Layers are ordered highest surface first, so a cave
-    /// aquifer below a lake/ocean is still present in the second layer.
+    /// Each cell contains [`crate::water::WATER_SURFACE_LAYERS`] body records:
+    /// surface, bed, kind, wave amplitude, flow angle and rapids. The shader
+    /// traces refracted sunlight through that wave field, so the metadata is
+    /// part of the same upload as the heights. Positive surface values are
+    /// real water bodies; negative surfaces mark dry wet-edge fringe cells
+    /// (the bed stores the fringe height). Layers are ordered highest surface
+    /// first, so a cave aquifer below a lake/ocean is still present in the
+    /// second layer.
     ///
     /// `out` must contain at least `size * size *
     /// WATER_SURFACE_FLOATS_PER_CELL` entries.
@@ -981,7 +951,10 @@ impl World {
         size: usize,
         out: &mut [f32],
     ) {
-        use crate::water::{WATER_SURFACE_FLOATS_PER_CELL, WATER_SURFACE_LAYERS, WATER_SURFACE_NONE};
+        use crate::water::{
+            WATER_SURFACE_FLOATS_PER_CELL, WATER_SURFACE_FLOATS_PER_LAYER,
+            WATER_SURFACE_LAYERS, WATER_SURFACE_NONE,
+        };
         let cells = size.saturating_mul(size);
         let floats = cells.saturating_mul(WATER_SURFACE_FLOATS_PER_CELL);
         if size == 0 || out.len() < floats {
@@ -1000,8 +973,16 @@ impl World {
                     };
                     let base = (lz * size + lx) * WATER_SURFACE_FLOATS_PER_CELL;
                     for (layer, body) in bodies.iter().take(WATER_SURFACE_LAYERS).enumerate() {
-                        out[base + layer * 2] = body.surface_y.max(0.01);
-                        out[base + layer * 2 + 1] = body.bed_y;
+                        let o = base + layer * WATER_SURFACE_FLOATS_PER_LAYER;
+                        out[o] = body.surface_y.max(0.01);
+                        out[o + 1] = body.bed_y;
+                        // Wave state for the refracted-light caustic trace.
+                        out[o + 2] = body.kind.as_u8() as f32;
+                        out[o + 3] = body.wave_amplitude();
+                        out[o + 4] = body.flow_angle;
+                        out[o + 5] = body.rapids;
+                        out[o + 6] = 0.0;
+                        out[o + 7] = 0.0;
                     }
                 }
             }
@@ -1015,7 +996,7 @@ impl World {
                 for lx in 0..size {
                     let base = (lz * size + lx) * WATER_SURFACE_FLOATS_PER_CELL;
                     for layer in 0..WATER_SURFACE_LAYERS {
-                        let surface = out[base + layer * 2];
+                        let surface = out[base + layer * WATER_SURFACE_FLOATS_PER_LAYER];
                         if surface <= 0.0 {
                             continue;
                         }
@@ -1040,9 +1021,16 @@ impl World {
                                 // Fill the first free layer; never overwrite a
                                 // real water body.
                                 for target in 0..WATER_SURFACE_LAYERS {
-                                    if out[n + target * 2] <= WATER_SURFACE_NONE + 1.0 {
-                                        out[n + target * 2] = -surface;
-                                        out[n + target * 2 + 1] = surface;
+                                    let o = n + target * WATER_SURFACE_FLOATS_PER_LAYER;
+                                    if out[o] <= WATER_SURFACE_NONE + 1.0 {
+                                        out[o] = -surface;
+                                        out[o + 1] = surface;
+                                        // Dry cells never trace caustics; clear
+                                        // the wave metadata so a later frame
+                                        // cannot read a stale body.
+                                        for extra in 2..WATER_SURFACE_FLOATS_PER_LAYER {
+                                            out[o + extra] = 0.0;
+                                        }
                                         break;
                                     }
                                 }
@@ -1117,52 +1105,7 @@ impl World {
         }
 
         let bodies = self.water_bodies_at(x, z);
-
-        // Cells under another water cell are always full. Pick the body that
-        // owns this cell so a cave aquifer does not inherit the lake's kind.
-        if self.get_block(x, y + 1, z) == water_id {
-            let body = bodies
-                .iter()
-                .find(|c| y as f32 >= c.bed_y - 0.001 && (y as f32) < c.surface_y - 0.001);
-            return WaterVertexInfo {
-                kind: body.map(|c| c.kind.as_u8()).unwrap_or(0),
-                fill: 255,
-                surface: false,
-                ..Default::default()
-            };
-        }
-
-        if bodies.is_empty() {
-            return WaterVertexInfo {
-                fill: 255,
-                surface: true,
-                ..Default::default()
-            };
-        }
-
-        // The top voxel of each registered body gets that body's continuous
-        // fill + wave animation. A lower, disconnected pool (a cave aquifer)
-        // is its own still body rather than a fabricated aquifer fallback.
-        let Some(column) = bodies
-            .iter()
-            .find(|c| (c.surface_y - 0.001).floor() as i32 == y)
-        else {
-            return WaterVertexInfo {
-                fill: 255,
-                surface: true,
-                ..Default::default()
-            };
-        };
-
-        WaterVertexInfo {
-            kind: column.kind.as_u8(),
-            fill: (column.fill * 255.0).round().clamp(0.0, 255.0) as u8,
-            amplitude: (column.wave_amplitude() * 32.0).clamp(0.0, 255.0) as u8,
-            flow_angle: crate::water::pack_angle(column.flow_angle),
-            flow_speed: crate::water::pack_unit(column.flow_speed / MAX_FLOW_SPEED),
-            rapids: crate::water::pack_unit(column.rapids),
-            surface: true,
-        }
+        water_vertex_info_from_bodies(y, self.get_block(x, y + 1, z) == water_id, &bodies)
     }
 
     /// Scan every disjoint water run in one horizontal column of a chunk.
@@ -1190,19 +1133,25 @@ impl World {
             }
             let bed_ly = ly;
             let column = if bodies.is_empty() {
-                let fill_u8 = if meta.fill == 0 { 255 } else { meta.fill };
-                let fill = fill_u8 as f32 / 255.0;
-                let surface_y = origin.y as f32 + top_ly as f32 + fill;
+                // `column_from_meta` owns the two-pixel inset and derives the
+                // raw fill from the chunk metadata, converting the top-cell
+                // base into the live surface.
+                let top_cell_y = origin.y as f32 + top_ly as f32;
                 let mut column =
-                    column_from_meta(meta, surface_y, origin.y as f32 + bed_ly as f32, fill);
+                    column_from_meta(meta, top_cell_y, origin.y as f32 + bed_ly as f32);
                 if !meta.is_some() || column.kind == WaterKind::None {
-                    column.kind = infer_kind(surface_y);
+                    // Kind inference is about the raw body height, not the
+                    // inset live surface (which sits 0.125 lower).
+                    column.kind = infer_kind(column.top_y());
                 }
                 column
             } else {
                 WaterColumn {
                     kind: WaterKind::Aquifer,
-                    surface_y: (origin.y + top_ly + 1) as f32,
+                    surface_y: crate::water::inset_surface_y(
+                        (origin.y + top_ly) as f32,
+                        1.0,
+                    ),
                     bed_y: (origin.y + bed_ly) as f32,
                     fill: 1.0,
                     ..Default::default()
@@ -1708,9 +1657,10 @@ mod tests {
         world.insert_chunk(cp, chunk_with_water(WaterKind::Ocean, 255, 4));
 
         let column = world.water_column_at(0, 0).expect("column registered");
+        let inset = crate::water::WATER_SURFACE_INSET;
         assert_eq!(column.kind, WaterKind::Ocean);
-        assert!((column.surface_y - 5.0).abs() < 1e-5);
-        assert!((column.depth() - 4.0).abs() < 1e-5);
+        assert!((column.surface_y - (5.0 - inset)).abs() < 1e-5);
+        assert!((column.depth() - (4.0 - inset)).abs() < 1e-5);
         assert_eq!(world.water_column_count(), 4);
         assert!(world.chunk_has_water(cp));
     }
@@ -1739,13 +1689,17 @@ mod tests {
             chunk
         });
         let column = world.water_column_at(0, 0).unwrap();
-        assert!((column.surface_y - 4.5).abs() < 0.01);
+        let inset = crate::water::WATER_SURFACE_INSET;
+        assert!((column.surface_y - (4.5 - inset)).abs() < 0.01);
 
         let submerged = world.water_submersion(
             glam::Vec3::new(0.2, 4.0, 0.2),
             glam::Vec3::new(0.8, 5.0, 0.8),
         );
-        assert!((submerged - 0.5).abs() < 0.02, "submersion={submerged}");
+        assert!(
+            (submerged - (0.5 - inset)).abs() < 0.02,
+            "submersion={submerged}"
+        );
     }
 
     #[test]
@@ -1771,7 +1725,12 @@ mod tests {
         world.insert_chunk(ChunkPos::new(0, 0, 0), lower);
 
         let column = world.water_column_at(0, 0).unwrap();
-        assert!((column.surface_y - 20.0).abs() < 1e-4, "surface={}", column.surface_y);
+        let inset = crate::water::WATER_SURFACE_INSET;
+        assert!(
+            (column.surface_y - (20.0 - inset)).abs() < 1e-4,
+            "surface={}",
+            column.surface_y
+        );
         assert!((column.bed_y - 1.0).abs() < 1e-4, "bed={}", column.bed_y);
         assert!(
             world.water_sample(glam::Vec3::new(0.5, 10.0, 0.5)).is_some(),
@@ -1797,23 +1756,30 @@ mod tests {
         let mut grid = vec![0.0; 9 * 9 * crate::water::WATER_SURFACE_FLOATS_PER_CELL];
         world.fill_water_surface_grid(-2, -2, 9, &mut grid);
         let cell = |grid: &[f32], x: usize, z: usize, layer: usize| {
-            let base = (z * 9 + x) * crate::water::WATER_SURFACE_FLOATS_PER_CELL + layer * 2;
+            let base = (z * 9 + x) * crate::water::WATER_SURFACE_FLOATS_PER_CELL
+                + layer * crate::water::WATER_SURFACE_FLOATS_PER_LAYER;
             (grid[base], grid[base + 1])
         };
 
         // The 2x2 water columns are positive at the lake surface with their
         // real bed; the second layer is empty.
+        let top = 5.0 - crate::water::WATER_SURFACE_INSET;
         for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
             let (surface, bed) = cell(&grid, x + 2, z + 2, 0);
-            assert!((surface - 5.0).abs() < 1e-4, "water cell ({x},{z}) = {surface}");
+            assert!((surface - top).abs() < 1e-4, "water cell ({x},{z}) = {surface}");
             assert!((bed - 1.0).abs() < 1e-4, "water bed ({x},{z}) = {bed}");
             assert_eq!(cell(&grid, x + 2, z + 2, 1).0, crate::water::WATER_SURFACE_NONE);
         }
+        // The lake layer carries its body kind and zero wave amplitude; the
+        // shader needs these to trace refracted light correctly.
+        let base = (2 * 9 + 2) * crate::water::WATER_SURFACE_FLOATS_PER_CELL;
+        assert!((grid[base + 2] - WaterKind::Lake.as_u8() as f32).abs() < 1e-6);
+        assert!(grid[base + 3].abs() < 1e-6, "lake wave amp = {}", grid[base + 3]);
         // The immediately adjacent dry beach is marked for wet edges, but
         // negative so the shader does not draw caustics on it.
         let (shore, fringe) = cell(&grid, 4, 2, 0); // world (2, 0)
-        assert!((shore + 5.0).abs() < 1e-4, "shore cell = {shore}");
-        assert!((fringe - 5.0).abs() < 1e-4, "fringe height = {fringe}");
+        assert!((shore + top).abs() < 1e-4, "shore cell = {shore}");
+        assert!((fringe - top).abs() < 1e-4, "fringe height = {fringe}");
         // Further inland is unmarked in every layer.
         for layer in 0..crate::water::WATER_SURFACE_LAYERS {
             assert_eq!(
@@ -1845,12 +1811,13 @@ mod tests {
         lower.set_water_meta(0, 0, WaterColumnMeta::new(WaterKind::Aquifer, 255, 0, 0, 0));
         world.insert_chunk(ChunkPos::new(0, 0, 0), lower);
 
+        let inset = crate::water::WATER_SURFACE_INSET;
         let bodies = world.water_bodies_at(0, 0);
         assert_eq!(bodies.len(), 2, "top lake + cave aquifer expected: {bodies:?}");
         assert_eq!(bodies[0].kind, WaterKind::Lake);
-        assert!((bodies[0].surface_y - 20.0).abs() < 1e-4);
+        assert!((bodies[0].surface_y - (20.0 - inset)).abs() < 1e-4);
         assert_eq!(bodies[1].kind, WaterKind::Aquifer);
-        assert!((bodies[1].surface_y - 5.0).abs() < 1e-4);
+        assert!((bodies[1].surface_y - (5.0 - inset)).abs() < 1e-4);
         assert!((bodies[1].bed_y - 1.0).abs() < 1e-4);
 
         assert_eq!(
@@ -1880,10 +1847,42 @@ mod tests {
         ];
         world.fill_water_surface_grid(-1, -1, 3, &mut grid);
         let base = (1 * 3 + 1) * crate::water::WATER_SURFACE_FLOATS_PER_CELL;
-        assert!((grid[base] - 20.0).abs() < 1e-4, "lake grid layer: {}", grid[base]);
+        assert!(
+            (grid[base] - (20.0 - inset)).abs() < 1e-4,
+            "lake grid layer: {}",
+            grid[base]
+        );
         assert!((grid[base + 1] - 16.0).abs() < 1e-4, "lake bed: {}", grid[base + 1]);
-        assert!((grid[base + 2] - 5.0).abs() < 1e-4, "cave grid layer: {}", grid[base + 2]);
-        assert!((grid[base + 3] - 1.0).abs() < 1e-4, "cave bed: {}", grid[base + 3]);
+        assert!((grid[base + 2] - WaterKind::Lake.as_u8() as f32).abs() < 1e-6);
+        let cave = base + crate::water::WATER_SURFACE_FLOATS_PER_LAYER;
+        assert!(
+            (grid[cave] - (5.0 - inset)).abs() < 1e-4,
+            "cave grid layer: {}",
+            grid[cave]
+        );
+        assert!((grid[cave + 1] - 1.0).abs() < 1e-4, "cave bed: {}", grid[cave + 1]);
+        assert!((grid[cave + 2] - WaterKind::Aquifer.as_u8() as f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn water_surface_grid_carries_river_wave_state() {
+        let world = World::new(42);
+        let cp = ChunkPos::new(0, 0, 0);
+        world.insert_chunk(cp, chunk_with_water(WaterKind::River, 255, 4));
+
+        let mut grid = vec![0.0; 3 * 3 * crate::water::WATER_SURFACE_FLOATS_PER_CELL];
+        world.fill_water_surface_grid(-1, -1, 3, &mut grid);
+        let base = (1 * 3 + 1) * crate::water::WATER_SURFACE_FLOATS_PER_CELL;
+        assert!((grid[base + 2] - WaterKind::River.as_u8() as f32).abs() < 1e-6);
+        let column = world.water_column_at(0, 0).expect("river column");
+        assert!((grid[base + 3] - column.wave_amplitude()).abs() < 1e-6);
+        assert!((grid[base + 4] - column.flow_angle).abs() < 0.02);
+        assert!((grid[base + 5] - column.rapids).abs() < 1e-6);
+        // The second layer is empty, so its surface must stay the sentinel.
+        assert_eq!(
+            grid[base + crate::water::WATER_SURFACE_FLOATS_PER_LAYER],
+            crate::water::WATER_SURFACE_NONE
+        );
     }
 
     #[test]
@@ -1901,12 +1900,13 @@ mod tests {
         chunk.set_water_meta(0, 0, WaterColumnMeta::new(WaterKind::Lake, 255, 0, 0, 0));
         world.insert_chunk(cp, chunk);
 
+        let inset = crate::water::WATER_SURFACE_INSET;
         let bodies = world.water_bodies_at(0, 0);
         assert_eq!(bodies.len(), 2, "both runs expected: {bodies:?}");
         assert_eq!(bodies[0].kind, WaterKind::Lake);
-        assert!((bodies[0].surface_y - 13.0).abs() < 1e-4);
+        assert!((bodies[0].surface_y - (13.0 - inset)).abs() < 1e-4);
         assert_eq!(bodies[1].kind, WaterKind::Aquifer);
-        assert!((bodies[1].surface_y - 4.0).abs() < 1e-4);
+        assert!((bodies[1].surface_y - (4.0 - inset)).abs() < 1e-4);
         assert!(world
             .water_sample(glam::Vec3::new(0.5, 11.0, 0.5))
             .is_some());
@@ -1925,10 +1925,12 @@ mod tests {
         assert!(column.wave_amplitude() > 0.5,
                 "test needs a wave large enough to clear the voxel top");
 
-        // Advance the clock to a crest whose surface is above the flat top
-        // voxel (y = 5). Old block-scan submersion reported zero here. The
-        // six-swell spectrum has non-commensurate phase speeds, so allow a
-        // longer search rather than weakening the crest requirement.
+        // The flat top voxel surface sits two texture pixels below y = 5.
+        // Advance the clock to a crest above it. Old block-scan submersion
+        // reported zero there. The six-swell spectrum has non-commensurate
+        // phase speeds, so allow a longer search rather than weakening the
+        // crest requirement.
+        let flat_top = 5.0 - crate::water::WATER_SURFACE_INSET;
         let mut surface = 0.0;
         for _ in 0..4_000 {
             world.tick_water(0.1);
@@ -1936,15 +1938,18 @@ mod tests {
                 .water_column_at(0, 0)
                 .unwrap()
                 .surface_at(0.5, 0.5, world.water_time());
-            if surface > 5.5 {
+            if surface > flat_top + 0.5 {
                 break;
             }
         }
-        assert!(surface > 5.5, "no crest found (surface={surface})");
+        assert!(
+            surface > flat_top + 0.5,
+            "no crest found (surface={surface})"
+        );
 
         let submerged = world.water_submersion(
-            glam::Vec3::new(0.2, 5.1, 0.2),
-            glam::Vec3::new(0.8, 5.9, 0.8),
+            glam::Vec3::new(0.2, flat_top + 0.1, 0.2),
+            glam::Vec3::new(0.8, flat_top + 0.9, 0.8),
         );
         assert!(submerged > 0.4, "crest must buoy the box (sub={submerged})");
     }
@@ -1960,7 +1965,9 @@ mod tests {
         assert!(world.place_water(1, 1, 1));
         let column = world.water_column_at(1, 1).expect("placed column");
         assert_eq!(column.kind, WaterKind::Pond);
-        assert!((column.surface_y - 2.0).abs() < 1e-5);
+        assert!(
+            (column.surface_y - (2.0 - crate::water::WATER_SURFACE_INSET)).abs() < 1e-5
+        );
         assert!(world.water_sample(glam::Vec3::new(1.5, 1.5, 1.5)).is_some());
 
         assert!(world.remove_water(1, 1, 1));
@@ -1977,7 +1984,9 @@ mod tests {
             .expect("inside river");
         assert_eq!(sample.kind, WaterKind::River);
         assert!(sample.flow_speed > 0.0);
-        assert!((sample.depth - 4.0).abs() < 1e-5);
+        assert!(
+            (sample.depth - (4.0 - crate::water::WATER_SURFACE_INSET)).abs() < 1e-5
+        );
         // A point well above the wave crest is not submerged.
         assert!(world
             .water_sample(glam::Vec3::new(0.5, 8.0, 0.5))
@@ -2023,6 +2032,8 @@ mod tests {
         assert!(top.surface);
         assert_eq!(top.kind, WaterKind::Ocean.as_u8());
         assert!(top.amplitude > 0);
+        // The top face is inset two texture pixels below y = 5.
+        assert_eq!(top.fill, 223);
         let under = world.water_vertex_info(0, 3, 0);
         assert!(!under.surface);
         assert_eq!(under.fill, 255);

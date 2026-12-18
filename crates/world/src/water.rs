@@ -22,13 +22,22 @@
 //! The world maintains a global map of [`WaterColumn`]s for each `x/z`, holding
 //! every disjoint vertical body (for example a lake and a cave aquifer below
 //! it) so physics, currents and caustics can address the correct body.
+//!
+//! Every full body's surface sits [`WATER_SURFACE_INSET`] below the top of its
+//! highest water voxel. That is the classic two-texture-pixel still-water
+//! level: shorelines and neighbouring blocks show a small lip instead of the
+//! water being flush with the block grid. Because the inset is baked into the
+//! live [`WaterColumn`], the mesher, buoyancy, caustics and wet-edge queries
+//! all agree on exactly where the player sees the surface.
 
 use glam::Vec2;
 use voxel_core::SEA_LEVEL;
 
 // Emitted by crates/world/build.rs from src/water_wave_model.rs. The render
 // build script emits the GLSL form of this same expression tree, so the CPU
-// and all shader paths share one ocean-wave definition.
+// and all shader paths share one ocean-wave definition. The generated include
+// also carries `WATER_SURFACE_INSET_PX` / `WATER_SURFACE_INSET` so the CPU
+// surface, the far-LOD plane and the shader fallback cannot drift apart.
 include!(concat!(env!("OUT_DIR"), "/water_wave_generated.rs"));
 
 /// Sea-level surface height in world units.
@@ -37,8 +46,39 @@ pub const OCEAN_LEVEL: f32 = SEA_LEVEL as f32;
 /// enclosed bodies rather than an extension of the ocean.
 pub const LAKE_LEVEL: f32 = SEA_LEVEL as f32 + 10.0;
 
+// `WATER_SURFACE_INSET_PX` and `WATER_SURFACE_INSET` come from the generated
+// include above (source: `water_wave_model.rs`). Vanilla-style water keeps the
+// surface two texture pixels below the block boundary.
+
 /// Maximum horizontal current speed of a flowing body, blocks/second.
 pub const MAX_FLOW_SPEED: f32 = 2.6;
+
+/// Height fraction of a water surface after the two-pixel inset.
+///
+/// `fill` is the fraction of the top voxel that is filled with water. A full
+/// cell (`1.0`) becomes `0.875`; a partly filled cell keeps its remaining
+/// height minus the inset. Very shallow cells retain a tiny positive height
+/// instead of collapsing into the voxel below, which would make
+/// [`WaterVertexInfo::height`] and the mesher's top-cell lookup disagree about
+/// which voxel owns the surface.
+#[inline]
+pub fn inset_surface_fill(fill: f32) -> f32 {
+    let fill = fill.clamp(0.0, 1.0);
+    if fill <= 0.0 {
+        return 0.0;
+    }
+    (fill - WATER_SURFACE_INSET).max(1.0 / 255.0)
+}
+
+/// Live surface height for a body whose highest water voxel starts at
+/// `top_cell_y` (its base) and is `fill` full.
+///
+/// Keeping this mapping in one place lets every constructor and the aquifer
+/// scan produce columns that satisfy [`WaterColumn::surface_y`]'s contract.
+#[inline]
+pub fn inset_surface_y(top_cell_y: f32, fill: f32) -> f32 {
+    top_cell_y + inset_surface_fill(fill)
+}
 
 /// Empty cell in a render-side water-surface grid. Must match the sentinel
 /// constant in `shaders/chunk.frag`.
@@ -47,9 +87,16 @@ pub const WATER_SURFACE_NONE: f32 = -1000.0;
 /// Number of vertically stacked water bodies uploaded per grid cell. The
 /// topmost body comes first; a cave aquifer below a lake/ocean is the second.
 pub const WATER_SURFACE_LAYERS: usize = 2;
-/// Floats per grid cell: `(surface, bed)` for each layer. A negative surface
-/// marks a dry wet-edge fringe cell whose bed is the fringe height.
-pub const WATER_SURFACE_FLOATS_PER_CELL: usize = WATER_SURFACE_LAYERS * 2;
+/// Floats per layer in the render-side grid:
+/// `(surface, bed, kind, amplitude, angle, rapids, pad, pad)`.
+/// `surface` and `bed` are world heights; `kind` is [`WaterKind`] as a float;
+/// the remaining fields are the wave metadata the shader needs to trace
+/// refracted light through the same surface the mesher displaces. A negative
+/// surface marks a dry wet-edge fringe cell whose bed is the fringe height.
+pub const WATER_SURFACE_FLOATS_PER_LAYER: usize = 8;
+/// Floats per grid cell: one [`WATER_SURFACE_FLOATS_PER_LAYER`] run per layer.
+pub const WATER_SURFACE_FLOATS_PER_CELL: usize =
+    WATER_SURFACE_LAYERS * WATER_SURFACE_FLOATS_PER_LAYER;
 
 /// Classification of a water body. Stored as a `u8` in [`WaterColumnMeta`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -177,11 +224,12 @@ impl WaterColumnMeta {
 #[derive(Clone, Copy, Debug)]
 pub struct WaterColumn {
     pub kind: WaterKind,
-    /// Height of the body surface, in world units (may be fractional).
+    /// Height of the body surface, in world units (may be fractional),
+    /// including the two-pixel [`WATER_SURFACE_INSET`].
     pub surface_y: f32,
     /// Height of the lowest water voxel, in world units.
     pub bed_y: f32,
-    /// Fill fraction of the top voxel (`0..=1`).
+    /// Fill fraction of the top voxel (`0..=1`) before the surface inset.
     pub fill: f32,
     /// Flow direction in radians.
     pub flow_angle: f32,
@@ -209,6 +257,15 @@ impl WaterColumn {
     #[inline]
     pub fn depth(&self) -> f32 {
         (self.surface_y - self.bed_y).max(0.0)
+    }
+
+    /// Upper face of this body's highest water voxel, before the surface
+    /// inset. Two vertical runs are one body only when the lower run's water
+    /// reaches the upper run's bed, so connectivity checks must use this raw
+    /// extent rather than the inset [`Self::surface_y`].
+    #[inline]
+    pub fn top_y(&self) -> f32 {
+        self.surface_y - inset_surface_fill(self.fill) + self.fill
     }
 
     #[inline]
@@ -319,6 +376,67 @@ impl WaterVertexInfo {
     }
 }
 
+/// Render-side water info for one cell, given the owning column bodies.
+///
+/// Shared by [`crate::world::World::water_vertex_info`] and
+/// [`crate::world::ChunkMeshSnapshot::water_vertex_info`] so the body
+/// selection rules and the two-pixel surface inset cannot drift between the
+/// live and snapshotted meshing paths. `above_is_water` is supplied by the
+/// caller because the cell above a chunk section may lie outside the
+/// snapshot's 18³ neighbourhood.
+pub(crate) fn water_vertex_info_from_bodies(
+    y: i32,
+    above_is_water: bool,
+    bodies: &[WaterColumn],
+) -> WaterVertexInfo {
+    // Cells under another water cell are always full. Pick the body that
+    // owns this cell so a cave aquifer does not inherit the lake's kind.
+    if above_is_water {
+        let body = bodies
+            .iter()
+            .find(|c| y as f32 >= c.bed_y - 0.001 && (y as f32) < c.surface_y - 0.001);
+        return WaterVertexInfo {
+            kind: body.map(|c| c.kind.as_u8()).unwrap_or(0),
+            fill: 255,
+            surface: false,
+            ..Default::default()
+        };
+    }
+    if bodies.is_empty() {
+        return WaterVertexInfo {
+            fill: 255,
+            surface: true,
+            ..Default::default()
+        };
+    }
+
+    // The top voxel of each registered body gets that body's continuous fill
+    // plus wave animation. A lower, disconnected pool (a cave aquifer) is its
+    // own still body rather than a fabricated aquifer fallback.
+    let Some(column) = bodies
+        .iter()
+        .find(|c| (c.surface_y - 0.001).floor() as i32 == y)
+    else {
+        return WaterVertexInfo {
+            fill: 255,
+            surface: true,
+            ..Default::default()
+        };
+    };
+
+    WaterVertexInfo {
+        kind: column.kind.as_u8(),
+        fill: (inset_surface_fill(column.fill) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        amplitude: (column.wave_amplitude() * 32.0).clamp(0.0, 255.0) as u8,
+        flow_angle: pack_angle(column.flow_angle),
+        flow_speed: pack_unit(column.flow_speed / MAX_FLOW_SPEED),
+        rapids: pack_unit(column.rapids),
+        surface: true,
+    }
+}
+
 /// Pack a `0..1` value into a byte.
 #[inline]
 pub fn pack_unit(v: f32) -> u8 {
@@ -344,18 +462,29 @@ pub fn unpack_angle(v: u8) -> f32 {
     v as f32 / 255.0 * std::f32::consts::TAU
 }
 
-/// Build a live water column from chunk metadata and a scanned surface.
+/// Build a live water column from chunk metadata and the base Y of its
+/// highest water voxel.
+///
+/// The fill fraction comes from `meta` (zero means a full legacy cell), so the
+/// raw top and fill cannot disagree. The constructor applies
+/// [`inset_surface_y`] so every [`WaterColumn::surface_y`] satisfies the
+/// live-surface contract; use [`WaterColumn::top_y`] to recover the raw top
+/// from a finished column.
 pub fn column_from_meta(
     meta: WaterColumnMeta,
-    surface_y: f32,
+    top_cell_y: f32,
     bed_y: f32,
-    fill: f32,
 ) -> WaterColumn {
+    let fill = if meta.fill == 0 {
+        1.0
+    } else {
+        meta.fill as f32 / 255.0
+    };
     WaterColumn {
         kind: meta.kind(),
-        surface_y,
+        surface_y: inset_surface_y(top_cell_y, fill),
         bed_y,
-        fill: fill.clamp(0.0, 1.0),
+        fill,
         flow_angle: unpack_angle(meta.flow_angle),
         flow_speed: unpack_unit(meta.flow_speed) * MAX_FLOW_SPEED,
         rapids: unpack_unit(meta.rapids),
@@ -416,11 +545,25 @@ mod tests {
             pack_unit(0.75),
             pack_unit(0.5),
         );
-        let col = column_from_meta(meta, 64.5, 60.0, 200.0 / 255.0);
+        let col = column_from_meta(meta, 64.0, 60.0);
         assert_eq!(col.kind, WaterKind::River);
-        assert!((col.surface_y - 64.5).abs() < 1e-6);
+        // The constructor owns the inset and derives fill from the metadata:
+        // the finished column exposes the live (inset) surface.
+        let fill = 200.0 / 255.0;
+        assert!((col.surface_y - (64.0 + fill - WATER_SURFACE_INSET)).abs() < 1e-6);
+        assert!((col.top_y() - (64.0 + fill)).abs() < 1e-6);
         assert!((col.flow_speed - 0.75 * MAX_FLOW_SPEED).abs() < 0.01);
         assert!((col.rapids - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn partial_fill_column_roundtrips_its_raw_top() {
+        let meta = WaterColumnMeta::new(WaterKind::Pond, 128, 0, 0, 0);
+        let fill = 128.0 / 255.0;
+        let col = column_from_meta(meta, 5.0, 3.0);
+        assert!((col.surface_y - (5.0 + fill - WATER_SURFACE_INSET)).abs() < 1e-6);
+        assert!((col.top_y() - (5.0 + fill)).abs() < 1e-6);
+        assert!((col.fill - fill).abs() < 1e-6);
     }
 
     #[test]
@@ -505,6 +648,24 @@ mod tests {
         assert_eq!((packed >> 16) & 0xFF, 200);
         assert_eq!((packed >> 24) & 0xFF, 90);
         assert_eq!((packed >> 4) & 0xF, 10);
+    }
+
+    #[test]
+    fn surface_inset_is_two_texture_pixels() {
+        assert!(
+            (WATER_SURFACE_INSET - WATER_SURFACE_INSET_PX as f32
+                / voxel_core::ATLAS_TILE_SIZE as f32)
+                .abs()
+                < 1e-6
+        );
+        assert_eq!(WATER_SURFACE_INSET_PX, 2);
+        assert!((inset_surface_fill(1.0) - 0.875).abs() < 1e-6);
+        let partial = inset_surface_fill(128.0 / 255.0);
+        assert!((partial - (128.0 / 255.0 - WATER_SURFACE_INSET)).abs() < 1e-6);
+        // A very shallow top cell keeps a sliver of height instead of
+        // collapsing into the voxel below.
+        assert!(inset_surface_fill(0.01) > 0.0);
+        assert_eq!(inset_surface_fill(0.0), 0.0);
     }
 
     #[test]
